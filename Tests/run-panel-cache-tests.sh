@@ -30,7 +30,7 @@ PY
 xcrun --sdk iphonesimulator swiftc -parse-as-library -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     -target "$(uname -m)-apple-ios17.0-simulator" \
     GrafLens/Models/GrafanaModels.swift GrafLens/Models/NativePanelData.swift \
-    GrafLens/Services/GrafanaAPIClient.swift GrafLens/Services/WebAuthManager.swift \
+    GrafLens/Services/ServerTrust.swift GrafLens/Services/GrafanaAPIClient.swift GrafLens/Services/WebAuthManager.swift \
     GrafLens/Services/PanelSessionCache.swift Tests/PanelCacheIntegrationTests.swift \
     -o "$APP/PanelCacheTests"
 kill -0 "$FIXTURE_PID" || { cat "$TEST_DIR/fixture.log"; exit 1; }

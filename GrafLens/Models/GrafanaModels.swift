@@ -755,6 +755,11 @@ struct ServerConnection: Codable, Identifiable, Hashable {
     var url: String
     var apiKey: String
     var useServiceAccount: Bool
+    /// Percent-encoded path Grafana is served from ("" at the host root), set once
+    /// a health check has confirmed it. Nil until the first successful connection.
+    var basePath: String?
+    /// SHA-256 of a certificate the user accepted although the system doesn't trust it.
+    var certificateFingerprint: String?
 
     init(id: UUID = UUID(), name: String = "", url: String = "https://play.grafana.org", apiKey: String = "", useServiceAccount: Bool = true) {
         self.id = id
@@ -764,23 +769,73 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         self.useServiceAccount = useServiceAccount
     }
 
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        apiKey = try c.decode(String.self, forKey: .apiKey)
+        useServiceAccount = try c.decode(Bool.self, forKey: .useServiceAccount)
+        // Connections saved before subpath support were always verified at the
+        // host root, even when the user had pasted a dashboard URL.
+        basePath = try c.decodeIfPresent(String.self, forKey: .basePath) ?? ""
+        certificateFingerprint = try c.decodeIfPresent(String.self, forKey: .certificateFingerprint)
+    }
+
     var displayName: String {
         name.isEmpty ? url : name
     }
 
+    /// Where Grafana is served from, without a trailing slash.
     var baseURL: URL? {
+        guard let parsed = parsedURL else { return nil }
+        return Self.baseURL(parsed, path: basePath ?? Self.prefixes(of: parsed)[0])
+    }
+
+    /// Paths Grafana might be served from. Users can paste a subpath
+    /// (`/grafana`) or any Grafana page (`/grafana/d/abc/home`), and the two can't
+    /// be told apart by name, so connecting probes each prefix, longest first.
+    var basePathCandidates: [String] {
+        guard let parsed = parsedURL else { return [] }
+        let prefixes = Self.prefixes(of: parsed)
+        guard let basePath else { return prefixes }
+        return [basePath] + prefixes.filter { $0 != basePath }
+    }
+
+    /// Whether a page reached during browser sign-in means Grafana finished it.
+    static func isSignedInPage(_ url: URL, baseURL: URL) -> Bool {
+        let base = baseURL.path
+        var path = url.path
+        if !base.isEmpty && base != "/" {
+            guard path == base || path.hasPrefix(base + "/") else { return false }
+            path.removeFirst(base.count)
+        }
+        return !path.hasPrefix("/login") && !path.contains("/auth/") && !path.contains("/oauth/")
+    }
+
+    private var parsedURL: URLComponents? {
         var urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if !urlString.hasPrefix("http://") && !urlString.hasPrefix("https://") {
             urlString = "https://" + urlString
         }
-        // Strip any path/query/fragment so users can paste any Grafana URL
-        // (e.g. https://play.grafana.org/dashboards → https://play.grafana.org)
-        guard let parsed = URLComponents(string: urlString) else { return nil }
+        return URLComponents(string: urlString)
+    }
+
+    private static func baseURL(_ parsed: URLComponents, path: String) -> URL? {
         var components = URLComponents()
         components.scheme = parsed.scheme
         components.host = parsed.host
         components.port = parsed.port
+        components.percentEncodedPath = path
         return components.url
+    }
+
+    /// "/a/b" → ["/a/b", "/a", ""]
+    private static func prefixes(of parsed: URLComponents) -> [String] {
+        let segments = parsed.percentEncodedPath.split(separator: "/")
+        return (0...segments.count).reversed().map { count in
+            segments.prefix(count).map { "/" + $0 }.joined()
+        }
     }
 }
 

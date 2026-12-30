@@ -9,9 +9,12 @@ class WebAuthManager: ObservableObject {
 
     @Published var sessionRevision = 0
     private var authCheckKey = "webAuthCompleted-unscoped"
+    /// Applies the active connection's accepted certificate to its web pages.
+    private(set) var trustPolicy: ServerTrustPolicy?
 
-    func selectConnection(_ id: UUID?) {
-        authCheckKey = "webAuthCompleted-" + (id?.uuidString ?? "none")
+    func selectConnection(_ connection: ServerConnection?) {
+        trustPolicy = connection.map(ServerTrustPolicy.init)
+        authCheckKey = "webAuthCompleted-" + (connection?.id.uuidString ?? "none")
         isAuthenticated = UserDefaults.standard.bool(forKey: authCheckKey)
         sessionRevision += 1
     }

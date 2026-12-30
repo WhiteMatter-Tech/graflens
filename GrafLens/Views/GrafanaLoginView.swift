@@ -78,16 +78,18 @@ struct GrafanaLoginWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {}
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(baseURL: baseURL, onAuthenticated: onAuthenticated, onError: onError)
+        Coordinator(baseURL: baseURL, trustPolicy: webAuthManager.trustPolicy, onAuthenticated: onAuthenticated, onError: onError)
     }
 
     class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         let baseURL: URL?
+        let trustPolicy: ServerTrustPolicy?
         let onAuthenticated: () -> Void
         let onError: (String) -> Void
 
-        init(baseURL: URL?, onAuthenticated: @escaping () -> Void, onError: @escaping (String) -> Void) {
+        init(baseURL: URL?, trustPolicy: ServerTrustPolicy?, onAuthenticated: @escaping () -> Void, onError: @escaping (String) -> Void) {
             self.baseURL = baseURL
+            self.trustPolicy = trustPolicy
             self.onAuthenticated = onAuthenticated
             self.onError = onError
         }
@@ -121,11 +123,10 @@ struct GrafanaLoginWebView: UIViewRepresentable {
         // MARK: - Navigation Completed
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard let url = webView.url else { return }
-            let path = url.path
+            guard let url = webView.url, let baseURL else { return }
 
-            // After OIDC login, Grafana redirects back to "/" or a dashboard URL
-            if !path.hasPrefix("/login") && !path.contains("/auth/") && !path.contains("/oauth/") {
+            // After OIDC login, Grafana redirects back to its home or a dashboard URL
+            if ServerConnection.isSignedInPage(url, baseURL: baseURL) {
                 webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                     let hasSession = cookies.contains { cookie in
                         cookie.name == "grafana_session" ||
@@ -139,6 +140,13 @@ struct GrafanaLoginWebView: UIViewRepresentable {
                     }
                 }
             }
+        }
+
+        // MARK: - Server Trust
+
+        func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+            let (disposition, credential) = trustPolicy?.respond(to: challenge) ?? (.performDefaultHandling, nil)
+            completionHandler(disposition, credential)
         }
 
         // MARK: - Error Handling

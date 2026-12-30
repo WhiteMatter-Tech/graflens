@@ -194,8 +194,7 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
                 default:            return (800, 400)
                 }
             }()
-            imageData = await Self.fetchPanelImage(
-                connection: connection,
+            imageData = await GrafanaAPIClient(connection: connection).renderedPanelImage(
                 dashboardUID: panel.dashboardUID,
                 panelID: panel.panelID,
                 width: width, height: height,
@@ -211,46 +210,6 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
             connectionName: connection.displayName,
             isPlaceholder: false
         )
-    }
-
-    /// Fetches a PNG snapshot from Grafana's /render endpoint (requires grafana-image-renderer plugin).
-    private static func fetchPanelImage(
-        connection: ServerConnection,
-        dashboardUID: String,
-        panelID: Int,
-        width: Int, height: Int,
-        from: String, to: String
-    ) async -> Data? {
-        guard let baseURL = connection.baseURL else { return nil }
-
-        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        components?.path = "/render/d-solo/\(dashboardUID)"
-        components?.queryItems = [
-            URLQueryItem(name: "orgId", value: "1"),
-            URLQueryItem(name: "panelId", value: "\(panelID)"),
-            URLQueryItem(name: "width", value: "\(width)"),
-            URLQueryItem(name: "height", value: "\(height)"),
-            URLQueryItem(name: "from", value: from),
-            URLQueryItem(name: "to", value: to),
-            URLQueryItem(name: "theme", value: "dark"),
-        ]
-
-        guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        if !connection.apiKey.isEmpty {
-            request.setValue("Bearer \(connection.apiKey)", forHTTPHeaderField: "Authorization")
-        }
-
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let contentType = http.value(forHTTPHeaderField: "Content-Type"),
-              contentType.contains("image") else {
-            return nil
-        }
-
-        return data
     }
 }
 

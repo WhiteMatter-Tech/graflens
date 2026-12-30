@@ -18,7 +18,7 @@ struct RootView: View {
         .animation(.easeInOut, value: connectionManager.isConnected)
         .onChange(of: connectionManager.activeConnection?.id, initial: true) { _, id in
             favoritesManager.selectConnection(id)
-            webAuthManager.selectConnection(id)
+            webAuthManager.selectConnection(connectionManager.activeConnection)
         }
     }
 }

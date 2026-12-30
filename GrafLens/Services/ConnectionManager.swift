@@ -58,8 +58,7 @@ class ConnectionManager: ObservableObject {
 
     func connect(to connection: ServerConnection) async throws {
         let attempt = UUID(); connectionAttempt = attempt
-        let client = GrafanaAPIClient(connection: connection)
-        let health = try await client.checkHealth()
+        let (connection, health) = try await GrafanaAPIClient.locate(connection)
         guard !Task.isCancelled, attempt == connectionAttempt else { throw CancellationError() }
         serverMajorVersion = health.version.flatMap { v in
             Int(v.split(separator: ".").first ?? "")
@@ -71,7 +70,11 @@ class ConnectionManager: ObservableObject {
         // Share with widget
         SharedDataManager.saveActiveConnection(connection)
 
-        if !connections.contains(where: { $0.id == connection.id }) {
+        if let index = connections.firstIndex(where: { $0.id == connection.id }) {
+            // Keep the verified path and any newly accepted certificate.
+            connections[index] = connection
+            saveConnections()
+        } else {
             addConnection(connection)
         }
     }

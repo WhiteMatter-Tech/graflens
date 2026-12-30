@@ -96,7 +96,38 @@ struct RegressionTests {
         check(GrafanaAPIClient.relativeSeconds("now-1e308d") == nil, "Overflowing time ranges must be rejected")
         check(MetricFormat.string(1, decimals: 2) == "1.00", "Explicit decimal precision must be preserved")
         try authenticationResponses()
+        try serverConnections()
         print("Passed \(checks) GrafLens regression checks.")
+    }
+    static func serverConnections() throws {
+        func base(_ url: String, path: String? = nil) -> String? {
+            var connection = ServerConnection(url: url); connection.basePath = path
+            return connection.baseURL?.absoluteString
+        }
+        check(base("https://host.example") == "https://host.example", "A plain host must stay unchanged")
+        check(base(" host.example:3000/ ") == "https://host.example:3000", "Default to HTTPS and drop the trailing slash")
+        check(base("https://host.example/grafana/?orgId=1#x") == "https://host.example/grafana", "Keep a subpath without its query or fragment")
+        check(base("https://host.example/grafana/d/abc/home", path: "/grafana") == "https://host.example/grafana", "The verified path must win over the pasted page")
+        check(base("https://host.example/my%20apps/grafana") == "https://host.example/my%20apps/grafana", "Escaped subpaths must not be encoded twice")
+        check(ServerConnection(url: "https://host.example").basePathCandidates == [""], "A plain host needs one probe")
+        check(ServerConnection(url: "https://host.example/grafana/d/abc").basePathCandidates == ["/grafana/d/abc", "/grafana/d", "/grafana", ""], "Probe the URL as entered first, then each parent")
+        var verified = ServerConnection(url: "https://host.example/grafana/d/abc"); verified.basePath = "/grafana"
+        check(verified.basePathCandidates.first == "/grafana" && verified.basePathCandidates.count == 4, "Reconnecting should start from the verified path")
+
+        let legacy = #"{"id":"00000000-0000-0000-0000-000000000001","name":"Old","url":"https://host.example/d/abc/home","apiKey":"key","useServiceAccount":true}"#
+        let old = try JSONDecoder().decode(ServerConnection.self, from: Data(legacy.utf8))
+        check(old.baseURL?.absoluteString == "https://host.example", "Connections saved by 2.0 must keep using the host root")
+        verified.certificateFingerprint = "ab12"
+        let restored = try JSONDecoder().decode(ServerConnection.self, from: JSONEncoder().encode(verified))
+        check(restored == verified, "The verified path and accepted certificate must survive saving")
+
+        func signedIn(_ url: String, base: String) -> Bool { ServerConnection.isSignedInPage(URL(string: url)!, baseURL: URL(string: base)!) }
+        check(signedIn("https://host.example/", base: "https://host.example"), "The home page completes a root sign-in")
+        check(!signedIn("https://host.example/login", base: "https://host.example"), "The login page is not a completed sign-in")
+        check(signedIn("https://host.example/grafana/", base: "https://host.example/grafana"), "The home page completes a subpath sign-in")
+        check(!signedIn("https://host.example/grafana/login/generic_oauth", base: "https://host.example/grafana"), "A subpath login page is not a completed sign-in")
+        check(!signedIn("https://idp.example/flow", base: "https://host.example/grafana"), "A provider page outside the subpath is not a completed sign-in")
+        check(ServerCertificate.display("ab12ff") == "AB:12:FF", "Fingerprints should match the format other tools show")
     }
     static func authenticationResponses() throws {
         func result(_ status: Int, _ body: String, mime: String? = "application/json",

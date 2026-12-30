@@ -9,6 +9,7 @@ struct ConnectView: View {
     @State private var error: String?
     @State private var showSavedConnections = false
     @State private var useAuthentication = false
+    @State private var trustRequest: CertificateTrustRequest?
 
     var body: some View {
         NavigationStack {
@@ -49,6 +50,9 @@ struct ConnectView: View {
                                 .keyboardType(.URL)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                            Text(verbatim: "Include the path if Grafana runs under one, such as https://example.com/grafana")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                         }
 
                         Toggle(isOn: $useAuthentication.animation()) {
@@ -123,7 +127,7 @@ struct ConnectView: View {
 
                             ForEach(connectionManager.connections) { conn in
                                 Button {
-                                    connectToSaved(conn)
+                                    attempt(conn)
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 2) {
@@ -190,32 +194,17 @@ struct ConnectView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(item: $trustRequest) { request in
+                CertificateTrustView(request: request, onTrust: attempt)
+            }
         }
     }
 
     private func connect() {
-        isConnecting = true
-        error = nil
-
-        let connection = ServerConnection(
-            name: connectionName,
-            url: serverURL,
-            apiKey: apiKey
-        )
-
-        Task {
-            do {
-                try await connectionManager.connect(to: connection)
-                HapticManager.success()
-            } catch {
-                self.error = error.localizedDescription
-                HapticManager.error()
-            }
-            isConnecting = false
-        }
+        attempt(ServerConnection(name: connectionName, url: serverURL, apiKey: apiKey))
     }
 
-    private func connectToSaved(_ connection: ServerConnection) {
+    private func attempt(_ connection: ServerConnection) {
         isConnecting = true
         error = nil
 
@@ -223,6 +212,9 @@ struct ConnectView: View {
             do {
                 try await connectionManager.connect(to: connection)
                 HapticManager.success()
+            } catch GrafanaAPIError.untrustedCertificate(let certificate) {
+                trustRequest = CertificateTrustRequest(connection: connection, certificate: certificate)
+                HapticManager.error()
             } catch {
                 self.error = error.localizedDescription
                 HapticManager.error()

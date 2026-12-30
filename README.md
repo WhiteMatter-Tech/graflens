@@ -18,6 +18,8 @@ Test the latest GrafLens builds via TestFlight:
 ## Features
 
 - **Multi-server support** - Connect to any Grafana instance with a service account token
+- **Subpaths and organizations** - Works with Grafana served under a path such as `/grafana`, and with tokens from any organization
+- **Self-signed certificates** - Review an untrusted certificate and accept it by SHA-256 fingerprint, for that connection only
 - **Dashboard browser** - Browse all dashboards organized by folder with search
 - **Native charts** - Interactive time-series, stat, and gauge rendering for supported Prometheus panels, with Grafana fallback
 - **Adaptive dashboards** - Refined chart cards, compact metric tiles, and layouts for iPhone, iPad, and Mac
@@ -85,6 +87,7 @@ GrafLens/
 │   ├── GrafanaAPIClient.swift     # Async/await Grafana REST API client
 │   ├── ConnectionManager.swift    # Server connection state & persistence
 │   ├── KeychainManager.swift      # API token storage in Keychain
+│   ├── ServerTrust.swift          # Per-connection certificate acceptance
 │   ├── WebAuthManager.swift       # Shared WKWebView session for OIDC
 │   ├── StoreManager.swift         # StoreKit 2 tip jar
 │   ├── AppearanceManager.swift    # Light/dark/system theme
@@ -100,6 +103,7 @@ GrafLens/
 └── Views/
     ├── RootView.swift
     ├── ConnectView.swift          # Server connection screen
+    ├── CertificateTrustView.swift # Review an untrusted certificate
     ├── ServerSwitcherView.swift   # Switch between saved servers
     ├── MainTabView.swift          # Tab bar navigation
     ├── DashboardListView.swift    # Dashboard list grouped by folder
@@ -129,6 +133,10 @@ GrafLensWidget/
 ```
 
 > The widget shares data with the main app via the `group.tech.whitematter.graflens` App Group. After cloning, you'll need to enable the App Groups capability for both targets under Signing & Capabilities and select your own development team.
+
+## Tests
+
+`Tests/run-regressions.sh`, `Tests/run-auth-error-tests.sh`, and `Tests/run-server-setup-tests.sh` run on the Mac against localhost fixtures. The [2.0 release notes](V2_RELEASE_NOTES.md#validation) cover the simulator suites.
 
 ## Contributing
 

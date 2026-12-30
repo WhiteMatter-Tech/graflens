@@ -22,6 +22,15 @@ struct SettingsView: View {
                         LabeledContent("Name", value: connection.displayName)
                         LabeledContent("URL", value: connection.url)
                         LabeledContent("API Auth", value: "Service Account Token")
+                        if let fingerprint = connection.certificateFingerprint {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Accepted Certificate (SHA-256)")
+                                Text(ServerCertificate.display(fingerprint))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                 }
 

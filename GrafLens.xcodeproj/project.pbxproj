@@ -8,6 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		AC100001 /* DashboardLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC100002 /* DashboardLayout.swift */; };
+        F20000000000000000000021 /* ServerTrust.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000022 /* ServerTrust.swift */; };
+        F20000000000000000000023 /* ServerTrust.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000022 /* ServerTrust.swift */; };
+        F20000000000000000000031 /* CertificateTrustView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000032 /* CertificateTrustView.swift */; };
         F20000000000000000000011 /* PanelSessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000012; };
         F20000000000000000000001 /* NativePanelData.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003; };
         F20000000000000000000002 /* NativePanelData.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003; };
@@ -89,6 +92,8 @@
 
 /* Begin PBXFileReference section */
 		AC100002 /* DashboardLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardLayout.swift; sourceTree = "<group>"; };
+        F20000000000000000000022 /* ServerTrust.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerTrust.swift; sourceTree = "<group>"; };
+        F20000000000000000000032 /* CertificateTrustView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertificateTrustView.swift; sourceTree = "<group>"; };
         F20000000000000000000012 /* PanelSessionCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSessionCache.swift; sourceTree = "<group>"; };
         F20000000000000000000003 /* NativePanelData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePanelData.swift; sourceTree = "<group>"; };
 		0B97FA5A53F6AA5B2764F02B /* PlaylistsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PlaylistsView.swift; sourceTree = "<group>"; };
@@ -224,6 +229,7 @@
 			children = (
 				AB000003 /* GrafanaAPIClient.swift */,
                 F20000000000000000000012 /* PanelSessionCache.swift */,
+                F20000000000000000000022 /* ServerTrust.swift */,
 				AB000004 /* ConnectionManager.swift */,
 				AB000016 /* WebAuthManager.swift */,
 				AB000018 /* StoreManager.swift */,
@@ -253,6 +259,7 @@
 			children = (
 				AB000007 /* RootView.swift */,
 				AB000008 /* ConnectView.swift */,
+				F20000000000000000000032 /* CertificateTrustView.swift */,
 				AB000009 /* MainTabView.swift */,
 				AB000010 /* DashboardListView.swift */,
 				AB000011 /* DashboardDetailView.swift */,
@@ -403,6 +410,7 @@
 				9CAA85A9FDDB39A7FCF91248 /* GrafLensWidget.swift in Sources */,
 				7759C5D6B874AEB85C43A1B4 /* GrafanaModels.swift in Sources */,
                 F20000000000000000000002 /* NativePanelData.swift in Sources */,
+                F20000000000000000000023 /* ServerTrust.swift in Sources */,
 				25970FBA986FD51B01713E48 /* GrafanaAPIClient.swift in Sources */,
 				F7D23F92F81F3364C965FC3A /* SharedDataManager.swift in Sources */,
 			);
@@ -416,6 +424,8 @@
 				AA000002 /* GrafanaModels.swift in Sources */,
                 F20000000000000000000001 /* NativePanelData.swift in Sources */,
                 F20000000000000000000011 /* PanelSessionCache.swift in Sources */,
+                F20000000000000000000021 /* ServerTrust.swift in Sources */,
+                F20000000000000000000031 /* CertificateTrustView.swift in Sources */,
 				AA000003 /* GrafanaAPIClient.swift in Sources */,
 				AA000004 /* ConnectionManager.swift in Sources */,
 				AA000005 /* DashboardListViewModel.swift in Sources */,

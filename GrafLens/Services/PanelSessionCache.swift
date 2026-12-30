@@ -108,6 +108,7 @@ struct PanelLoadRequest: Equatable {
     @Published var error: String?
     @Published var loadedAt: Date?
     private(set) var webView: WKWebView?
+    private weak var auth: WebAuthManager?
     private var requestID: UUID?
     private var navigation: WKNavigation?
     private var pendingRequest: (url: URL, id: UUID)?
@@ -134,6 +135,7 @@ struct PanelLoadRequest: Equatable {
         // whole card viewport, including when the card sits beneath a toolbar.
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.navigationDelegate = self
+        self.auth = auth
         self.webView = webView
         return webView
     }
@@ -286,6 +288,11 @@ struct PanelLoadRequest: Equatable {
                 : "Grafana returned an error (\(response.statusCode)). Try refreshing the panel."
             decisionHandler(.cancel)
         } else { decisionHandler(.allow) }
+    }
+    func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                 completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let (disposition, credential) = auth?.trustPolicy?.respond(to: challenge) ?? (.performDefaultHandling, nil)
+        completionHandler(disposition, credential)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard webView === self.webView else { return }

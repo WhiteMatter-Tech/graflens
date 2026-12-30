@@ -10,6 +10,7 @@ enum GrafanaAPIError: LocalizedError {
     case notFound
     case serverError(Int)
     case networkError(Error)
+    case untrustedCertificate(ServerCertificate)
     case decodingError(Error)
 
     var errorDescription: String? {
@@ -23,6 +24,7 @@ enum GrafanaAPIError: LocalizedError {
         case .notFound: return "Resource not found"
         case .serverError(let code): return "Server error (\(code))"
         case .networkError(let error): return "Network error: \(error.localizedDescription)"
+        case .untrustedCertificate(let certificate): return "\(certificate.host) presented a certificate this device doesn’t trust. To review it, choose this server again from the connection screen."
         case .decodingError(let error): return "Failed to parse response: \(error.localizedDescription)"
         }
     }
@@ -32,6 +34,7 @@ actor GrafanaAPIClient {
     private let connection: ServerConnection
     nonisolated let connectionID: UUID
     private let session: URLSession
+    private let trustPolicy: ServerTrustPolicy
 
     init(connection: ServerConnection) {
         self.connection = connection
@@ -39,7 +42,38 @@ actor GrafanaAPIClient {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: config)
+        let trustPolicy = ServerTrustPolicy(connection: connection)
+        self.trustPolicy = trustPolicy
+        self.session = URLSession(configuration: config, delegate: trustPolicy, delegateQueue: nil)
+    }
+
+    // A session retains its delegate until it is invalidated.
+    deinit { session.finishTasksAndInvalidate() }
+
+    // MARK: - Connecting
+
+    /// Finds where Grafana answers its health check, starting from the URL exactly
+    /// as entered. Returns the connection with that base path recorded.
+    static func locate(_ connection: ServerConnection) async throws -> (connection: ServerConnection, health: GrafanaHealth) {
+        var failure: GrafanaAPIError?
+        for path in connection.basePathCandidates {
+            var candidate = connection
+            candidate.basePath = path
+            do {
+                let health = try await GrafanaAPIClient(connection: candidate).checkHealth()
+                guard health.database != nil || health.version != nil else { throw GrafanaAPIError.invalidResponse }
+                return (candidate, health)
+            } catch let error as GrafanaAPIError {
+                switch error {
+                // The host itself is the problem, so other paths can't help.
+                case .networkError, .untrustedCertificate, .invalidURL: throw error
+                // "Not found" is expected while probing; anything else explains more.
+                case .notFound: break
+                default: failure = failure ?? error
+                }
+            }
+        }
+        throw failure ?? (connection.basePathCandidates.isEmpty ? .invalidURL : .notFound)
     }
 
     // MARK: - Health
@@ -84,6 +118,20 @@ actor GrafanaAPIClient {
 
     func getCurrentOrg() async throws -> GrafanaOrg {
         return try await request(path: "/api/org")
+    }
+
+    /// The organization this connection's credentials act in, or nil if Grafana
+    /// won't say. Tokens belong to one organization, so it is looked up once.
+    private func organizationID() async -> Int? {
+        await OrganizationCache.shared.id(for: connection) { [self] in
+            do {
+                return try await getCurrentOrg().id
+            } catch GrafanaAPIError.forbidden {
+                // Tokens without `orgs:read` can still describe themselves.
+                let user: SignedInUser = try await request(path: "/api/user")
+                return user.orgId
+            }
+        }
     }
 
     // MARK: - Star / Unstar
@@ -447,6 +495,9 @@ actor GrafanaAPIClient {
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
+            if let certificate = trustPolicy.rejectedCertificate(for: error) {
+                throw GrafanaAPIError.untrustedCertificate(certificate)
+            }
             throw GrafanaAPIError.networkError(error)
         }
 
@@ -563,13 +614,8 @@ actor GrafanaAPIClient {
 
     // MARK: - Panel Embed URL
 
-    func panelEmbedURL(dashboardUID: String, panelID: Int, from: String = "now-6h", to: String = "now", theme: String = "dark", variables: [String: [String]] = [:]) -> URL? {
-        guard let base = connection.baseURL else { return nil }
-        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
-        components?.path = "/d-solo/\(dashboardUID)"
+    func panelEmbedURL(dashboardUID: String, panelID: Int, from: String = "now-6h", to: String = "now", theme: String = "dark", variables: [String: [String]] = [:]) async -> URL? {
         var items = [
-            URLQueryItem(name: "orgId", value: "1"),
-            URLQueryItem(name: "panelId", value: "\(panelID)"),
             URLQueryItem(name: "from", value: from),
             URLQueryItem(name: "to", value: to),
             URLQueryItem(name: "theme", value: theme),
@@ -580,8 +626,44 @@ actor GrafanaAPIClient {
                 items.append(URLQueryItem(name: "var-\(name)", value: value))
             }
         }
-        components?.queryItems = items
-        return components?.url
+        return await soloPanelURL("/d-solo", dashboardUID: dashboardUID, panelID: panelID, items: items)
+    }
+
+    /// Fetches a PNG from Grafana's /render endpoint (requires grafana-image-renderer).
+    func renderedPanelImage(dashboardUID: String, panelID: Int, width: Int, height: Int, from: String, to: String) async -> Data? {
+        guard let url = await soloPanelURL("/render/d-solo", dashboardUID: dashboardUID, panelID: panelID, items: [
+            URLQueryItem(name: "width", value: "\(width)"),
+            URLQueryItem(name: "height", value: "\(height)"),
+            URLQueryItem(name: "from", value: from),
+            URLQueryItem(name: "to", value: to),
+            URLQueryItem(name: "theme", value: "dark"),
+        ]) else { return nil }
+        var request = URLRequest(url: url)
+        if !connection.apiKey.isEmpty {
+            request.setValue("Bearer \(connection.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              http.mimeType?.hasPrefix("image/") == true else { return nil }
+        return data
+    }
+
+    private func soloPanelURL(_ route: String, dashboardUID: String, panelID: Int, items: [URLQueryItem]) async -> URL? {
+        guard let base = connection.baseURL,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        components.path += "\(route)/\(dashboardUID)"
+        var query = [
+            URLQueryItem(name: "panelId", value: "\(panelID)"),
+            // Recent Grafana versions draw a "Powered by" badge over embedded panels.
+            URLQueryItem(name: "hideLogo", value: "true"),
+        ]
+        // Embeds are scoped to an organization. When it's unknown, leave it out so
+        // Grafana uses the browser session's own rather than a wrong guess.
+        if let orgID = await organizationID() {
+            query.insert(URLQueryItem(name: "orgId", value: "\(orgID)"), at: 0)
+        }
+        components.queryItems = query + items
+        return components.url
     }
 
     func dashboardURL(uid: String) -> URL? {
@@ -666,6 +748,9 @@ actor GrafanaAPIClient {
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
+            if let certificate = trustPolicy.rejectedCertificate(for: error) {
+                throw GrafanaAPIError.untrustedCertificate(certificate)
+            }
             throw GrafanaAPIError.networkError(error)
         }
         try Self.validateAPIResponse(data: data, response: response)
@@ -698,5 +783,33 @@ actor GrafanaAPIClient {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         return try await executeRequest(urlRequest)
+    }
+}
+
+private struct SignedInUser: Decodable { let orgId: Int }
+
+/// API clients are created per use, so lookups are shared across them. Panels that
+/// load together wait on one request.
+private actor OrganizationCache {
+    static let shared = OrganizationCache()
+    private struct Key: Hashable { let url: URL?; let apiKey: String }
+    private var lookups: [Key: Task<Int?, Error>] = [:]
+
+    func id(for connection: ServerConnection, fetch: @escaping @Sendable () async throws -> Int) async -> Int? {
+        let key = Key(url: connection.baseURL, apiKey: connection.apiKey)
+        let lookup = lookups[key] ?? Task {
+            do {
+                return try await fetch()
+            } catch GrafanaAPIError.unauthorized, GrafanaAPIError.forbidden, GrafanaAPIError.notFound {
+                return nil // A definite answer; asking again for every panel won't change it.
+            }
+        }
+        lookups[key] = lookup
+        do {
+            return try await lookup.value
+        } catch {
+            if lookups[key] == lookup { lookups[key] = nil }
+            return nil
+        }
     }
 }
