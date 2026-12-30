@@ -5,20 +5,26 @@ enum GrafanaAPIError: LocalizedError {
     case invalidResponse
     case unauthorized
     case forbidden
+    case webSignInRequired
+    case webPageReturned
     case notFound
     case serverError(Int)
     case networkError(Error)
+    case untrustedCertificate(ServerCertificate)
     case decodingError(Error)
 
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "Invalid server URL"
         case .invalidResponse: return "Invalid response from server"
-        case .unauthorized: return "Unauthorized - check your token. Grafana v13+ requires a service account token (glsa_...). Old API keys are no longer accepted."
-        case .forbidden: return "Access forbidden - insufficient permissions"
+        case .unauthorized: return "Authentication was rejected (HTTP 401). Grafana or a sign-in proxy may have rejected this request. Check your Grafana service account token and whether your proxy allows Grafana API access. This response alone does not prove the token is invalid."
+        case .forbidden: return "Access was denied (HTTP 403). Check the service account’s Grafana permissions and any access rules in your sign-in proxy."
+        case .webSignInRequired: return "The API request reached a browser sign-in page. A proxy such as Authentik may require a separate session. Browser sign-in in GrafLens does not currently authenticate its API requests. Ask your administrator how Grafana API clients should authenticate."
+        case .webPageReturned: return "The server returned a web page instead of Grafana API data. Check that the server URL points to Grafana. A sign-in proxy may be intercepting API requests; browser sign-in in GrafLens does not currently authenticate its API requests."
         case .notFound: return "Resource not found"
         case .serverError(let code): return "Server error (\(code))"
         case .networkError(let error): return "Network error: \(error.localizedDescription)"
+        case .untrustedCertificate(let certificate): return "\(certificate.host) presented a certificate this device doesn’t trust. To review it, choose this server again from the connection screen."
         case .decodingError(let error): return "Failed to parse response: \(error.localizedDescription)"
         }
     }
@@ -26,14 +32,48 @@ enum GrafanaAPIError: LocalizedError {
 
 actor GrafanaAPIClient {
     private let connection: ServerConnection
+    nonisolated let connectionID: UUID
     private let session: URLSession
+    private let trustPolicy: ServerTrustPolicy
 
     init(connection: ServerConnection) {
         self.connection = connection
+        self.connectionID = connection.id
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
-        self.session = URLSession(configuration: config)
+        let trustPolicy = ServerTrustPolicy(connection: connection)
+        self.trustPolicy = trustPolicy
+        self.session = URLSession(configuration: config, delegate: trustPolicy, delegateQueue: nil)
+    }
+
+    // A session retains its delegate until it is invalidated.
+    deinit { session.finishTasksAndInvalidate() }
+
+    // MARK: - Connecting
+
+    /// Finds where Grafana answers its health check, starting from the URL exactly
+    /// as entered. Returns the connection with that base path recorded.
+    static func locate(_ connection: ServerConnection) async throws -> (connection: ServerConnection, health: GrafanaHealth) {
+        var failure: GrafanaAPIError?
+        for path in connection.basePathCandidates {
+            var candidate = connection
+            candidate.basePath = path
+            do {
+                let health = try await GrafanaAPIClient(connection: candidate).checkHealth()
+                guard health.database != nil || health.version != nil else { throw GrafanaAPIError.invalidResponse }
+                return (candidate, health)
+            } catch let error as GrafanaAPIError {
+                switch error {
+                // The host itself is the problem, so other paths can't help.
+                case .networkError, .untrustedCertificate, .invalidURL: throw error
+                // "Not found" is expected while probing; anything else explains more.
+                case .notFound: break
+                default: failure = failure ?? error
+                }
+            }
+        }
+        throw failure ?? (connection.basePathCandidates.isEmpty ? .invalidURL : .notFound)
     }
 
     // MARK: - Health
@@ -78,6 +118,20 @@ actor GrafanaAPIClient {
 
     func getCurrentOrg() async throws -> GrafanaOrg {
         return try await request(path: "/api/org")
+    }
+
+    /// The organization this connection's credentials act in, or nil if Grafana
+    /// won't say. Tokens belong to one organization, so it is looked up once.
+    private func organizationID() async -> Int? {
+        await OrganizationCache.shared.id(for: connection) { [self] in
+            do {
+                return try await getCurrentOrg().id
+            } catch GrafanaAPIError.forbidden {
+                // Tokens without `orgs:read` can still describe themselves.
+                let user: SignedInUser = try await request(path: "/api/user")
+                return user.orgId
+            }
+        }
     }
 
     // MARK: - Star / Unstar
@@ -190,6 +244,67 @@ actor GrafanaAPIClient {
 
     func deletePlaylist(uid: String) async throws -> MessageResponse {
         return try await deleteRequest(path: "/api/playlists/\(uid)")
+    }
+
+    // MARK: - Native panel data
+
+    func queryNativePanel(_ panel: Panel, from: String, to: String = "now", annotationDashboardUID: String? = nil) async throws -> NativePanelResult {
+        guard NativePanelConfiguration.supported(panel) != nil else { throw NativePanelError.unsupported }
+        let targets = (panel.document["targets"]?.array ?? []).compactMap(\.object).filter { $0["hide"]?.bool != true }
+        guard !targets.isEmpty else { throw NativePanelError.unsupported }
+        var queries: [JSONValue] = []
+        let now = Date()
+        guard let seconds = Self.relativeSeconds(from), to == "now" else { throw NativePanelError.unsupported }
+        let start = now.addingTimeInterval(-seconds)
+        for target in targets {
+            guard let expression = target["expr"]?.string, !expression.isEmpty, !expression.contains("$"),
+                  target["instant"]?.bool != true, target["range"]?.bool != false, target["exemplar"]?.bool != true,
+                  target["format"]?.string ?? "time_series" == "time_series" else { throw NativePanelError.unsupported }
+            let ds = target["datasource"] ?? panel.document["datasource"]
+            guard let uid = ds?["uid"]?.string, !uid.contains("$"),
+                  ds?["type"]?.string == "prometheus" else { throw NativePanelError.unsupported }
+            var query = target
+            query["datasource"] = ds
+            query["range"] = .bool(true)
+            query["instant"] = .bool(false)
+            query["maxDataPoints"] = .integer(600)
+            query["intervalMs"] = .integer(Int64(Swift.max(seconds * 1000 / 600, 1000)))
+            queries.append(.object(query))
+        }
+        let body: [String: JSONValue] = ["queries": .array(queries),
+            "from": .string(String(Int64(start.timeIntervalSince1970 * 1000))),
+            "to": .string(String(Int64(now.timeIntervalSince1970 * 1000)))]
+        let response: JSONValue = try await postRequest(path: "/api/ds/query", body: body)
+        // Field-level settings supplied by a datasource cannot silently override the native configuration.
+        for result in response["results"]?.object?.values ?? Dictionary<String, JSONValue>().values {
+            for frame in result["frames"]?.array ?? [] {
+                for field in frame["schema"]?["fields"]?.array ?? [] where field["type"]?.string == "number" {
+                    let config = field["config"]?.object ?? [:]
+                    for key in ["unit", "decimals", "min", "max", "mappings", "thresholds", "color", "custom"] {
+                        if let setting = config[key], setting != .null, setting != panel.fieldDefaults[key] { throw NativePanelError.unsupported }
+                    }
+                }
+            }
+        }
+        let series = try NativeFrameDecoder.decode(response, targets: targets)
+        // Stat and gauge reduction of multiple fields needs Grafana's own layout.
+        if panel.type != "timeseries", series.count > 1 { throw NativePanelError.unsupported }
+        var result = NativePanelResult(series: series, from: start, to: now, loadedAt: Date())
+        if panel.type == "timeseries", let uid = annotationDashboardUID {
+            let annotations = try await getAnnotations(dashboardUID: uid, from: Int64(start.timeIntervalSince1970 * 1000), to: Int64(now.timeIntervalSince1970 * 1000), limit: 1000)
+            // Avoid claiming complete annotation support when the server truncated the result.
+            guard annotations.count < 1000 else { throw NativePanelError.unsupported }
+            result.annotations = annotations.filter { $0.panelId == nil || $0.panelId == 0 || $0.panelId == panel.id }
+        }
+        return result
+    }
+
+    static func relativeSeconds(_ from: String) -> TimeInterval? {
+        guard from.hasPrefix("now-"), let unit = from.last,
+              let n = Double(from.dropFirst(4).dropLast()), n.isFinite, n > 0,
+              let multiplier: Double = ["m": 60, "h": 3600, "d": 86400][String(unit)] else { return nil }
+        let seconds = n * multiplier
+        return seconds.isFinite && seconds <= 366 * 86400 ? seconds : nil
     }
 
     // MARK: - Synthetic Monitoring
@@ -339,7 +454,6 @@ actor GrafanaAPIClient {
         }
 
         // Build a query for each target.
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
         var queries: [[String: Any]] = []
         for (i, target) in targets.enumerated() {
             var q: [String: Any] = [
@@ -361,8 +475,8 @@ actor GrafanaAPIClient {
 
         let body: [String: Any] = [
             "queries": queries,
-            "from": "\(now - 21600000)",   // 6h ago in epoch ms
-            "to": "\(now)"
+            "from": from,
+            "to": to
         ]
 
         guard let baseURL = connection.baseURL else { throw GrafanaAPIError.invalidURL }
@@ -381,6 +495,9 @@ actor GrafanaAPIClient {
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
+            if let certificate = trustPolicy.rejectedCertificate(for: error) {
+                throw GrafanaAPIError.untrustedCertificate(certificate)
+            }
             throw GrafanaAPIError.networkError(error)
         }
 
@@ -443,24 +560,8 @@ actor GrafanaAPIClient {
     }
 
     private static func formatPanelValue(_ value: Any) -> String {
-        if let n = value as? Double {
-            if n == n.rounded() && n < 1_000_000 {
-                return String(Int(n))
-            }
-            if n >= 1_000_000_000 {
-                return String(format: "%.1fB", n / 1_000_000_000)
-            }
-            if n >= 1_000_000 {
-                return String(format: "%.1fM", n / 1_000_000)
-            }
-            if n >= 10_000 {
-                return String(format: "%.1fK", n / 1_000)
-            }
-            return String(format: "%.1f", n)
-        }
-        if let n = value as? Int {
-            return String(n)
-        }
+        if value is NSNull { return "—" }
+        if let n = value as? Double { return MetricFormat.string(n, unit: "short") }
         return "\(value)"
     }
 
@@ -513,13 +614,8 @@ actor GrafanaAPIClient {
 
     // MARK: - Panel Embed URL
 
-    func panelEmbedURL(dashboardUID: String, panelID: Int, from: String = "now-6h", to: String = "now", theme: String = "dark", variables: [String: [String]] = [:]) -> URL? {
-        guard let base = connection.baseURL else { return nil }
-        var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
-        components?.path = "/d-solo/\(dashboardUID)"
+    func panelEmbedURL(dashboardUID: String, panelID: Int, from: String = "now-6h", to: String = "now", theme: String = "dark", variables: [String: [String]] = [:]) async -> URL? {
         var items = [
-            URLQueryItem(name: "orgId", value: "1"),
-            URLQueryItem(name: "panelId", value: "\(panelID)"),
             URLQueryItem(name: "from", value: from),
             URLQueryItem(name: "to", value: to),
             URLQueryItem(name: "theme", value: theme),
@@ -530,8 +626,44 @@ actor GrafanaAPIClient {
                 items.append(URLQueryItem(name: "var-\(name)", value: value))
             }
         }
-        components?.queryItems = items
-        return components?.url
+        return await soloPanelURL("/d-solo", dashboardUID: dashboardUID, panelID: panelID, items: items)
+    }
+
+    /// Fetches a PNG from Grafana's /render endpoint (requires grafana-image-renderer).
+    func renderedPanelImage(dashboardUID: String, panelID: Int, width: Int, height: Int, from: String, to: String) async -> Data? {
+        guard let url = await soloPanelURL("/render/d-solo", dashboardUID: dashboardUID, panelID: panelID, items: [
+            URLQueryItem(name: "width", value: "\(width)"),
+            URLQueryItem(name: "height", value: "\(height)"),
+            URLQueryItem(name: "from", value: from),
+            URLQueryItem(name: "to", value: to),
+            URLQueryItem(name: "theme", value: "dark"),
+        ]) else { return nil }
+        var request = URLRequest(url: url)
+        if !connection.apiKey.isEmpty {
+            request.setValue("Bearer \(connection.apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              http.mimeType?.hasPrefix("image/") == true else { return nil }
+        return data
+    }
+
+    private func soloPanelURL(_ route: String, dashboardUID: String, panelID: Int, items: [URLQueryItem]) async -> URL? {
+        guard let base = connection.baseURL,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        components.path += "\(route)/\(dashboardUID)"
+        var query = [
+            URLQueryItem(name: "panelId", value: "\(panelID)"),
+            // Recent Grafana versions draw a "Powered by" badge over embedded panels.
+            URLQueryItem(name: "hideLogo", value: "true"),
+        ]
+        // Embeds are scoped to an organization. When it's unknown, leave it out so
+        // Grafana uses the browser session's own rather than a wrong guess.
+        if let orgID = await organizationID() {
+            query.insert(URLQueryItem(name: "orgId", value: "\(orgID)"), at: 0)
+        }
+        components.queryItems = query + items
+        return components.url
     }
 
     func dashboardURL(uid: String) -> URL? {
@@ -578,24 +710,50 @@ actor GrafanaAPIClient {
         return try await executeRequest(urlRequest)
     }
 
+    /// Classify only observable response facts. A 401 cannot identify which
+    /// authentication layer rejected the request. Never expose response bodies,
+    /// redirect queries, or credentials in the user-facing diagnostic.
+    nonisolated static func validateAPIResponse(data: Data, response: URLResponse) throws {
+        guard let response = response as? HTTPURLResponse else {
+            throw GrafanaAPIError.invalidResponse
+        }
+        // Preserve HTTP failures even when a gateway sends an HTML error page.
+        switch response.statusCode {
+        case 200..<300: break
+        case 401: throw GrafanaAPIError.unauthorized
+        case 403: throw GrafanaAPIError.forbidden
+        case 404: throw GrafanaAPIError.notFound
+        default: throw GrafanaAPIError.serverError(response.statusCode)
+        }
+        let prefix = String(decoding: data.prefix(8192), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+            .lowercased()
+        let isHTML = ["text/html", "application/xhtml+xml"].contains(response.mimeType?.lowercased() ?? "")
+            || prefix.hasPrefix("<!doctype html") || prefix.hasPrefix("<html")
+            || prefix.hasPrefix("<head") || prefix.hasPrefix("<body") || prefix.hasPrefix("<form")
+        guard isHTML else { return }
+        let segments = Set((response.url?.path.lowercased() ?? "").split(separator: "/").map(String.init))
+        let loginPaths: Set<String> = ["login", "signin", "sign-in", "authorize", "oauth", "oauth2", "flow"]
+        let hasPasswordField = prefix.contains("<input")
+            && ["type=\"password\"", "type='password'", "type=password"].contains(where: prefix.contains)
+        if !segments.isDisjoint(with: loginPaths) || hasPasswordField {
+            throw GrafanaAPIError.webSignInRequired
+        }
+        throw GrafanaAPIError.webPageReturned
+    }
+
     private func executeRequest<T: Decodable>(_ urlRequest: URLRequest) async throws -> T {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch {
+            if let certificate = trustPolicy.rejectedCertificate(for: error) {
+                throw GrafanaAPIError.untrustedCertificate(certificate)
+            }
             throw GrafanaAPIError.networkError(error)
         }
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GrafanaAPIError.invalidResponse
-        }
-        switch httpResponse.statusCode {
-        case 200..<300: break
-        case 401: throw GrafanaAPIError.unauthorized
-        case 403: throw GrafanaAPIError.forbidden
-        case 404: throw GrafanaAPIError.notFound
-        default: throw GrafanaAPIError.serverError(httpResponse.statusCode)
-        }
+        try Self.validateAPIResponse(data: data, response: response)
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
@@ -624,36 +782,34 @@ actor GrafanaAPIClient {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let data: Data
-        let response: URLResponse
+        return try await executeRequest(urlRequest)
+    }
+}
+
+private struct SignedInUser: Decodable { let orgId: Int }
+
+/// API clients are created per use, so lookups are shared across them. Panels that
+/// load together wait on one request.
+private actor OrganizationCache {
+    static let shared = OrganizationCache()
+    private struct Key: Hashable { let url: URL?; let apiKey: String }
+    private var lookups: [Key: Task<Int?, Error>] = [:]
+
+    func id(for connection: ServerConnection, fetch: @escaping @Sendable () async throws -> Int) async -> Int? {
+        let key = Key(url: connection.baseURL, apiKey: connection.apiKey)
+        let lookup = lookups[key] ?? Task {
+            do {
+                return try await fetch()
+            } catch GrafanaAPIError.unauthorized, GrafanaAPIError.forbidden, GrafanaAPIError.notFound {
+                return nil // A definite answer; asking again for every panel won't change it.
+            }
+        }
+        lookups[key] = lookup
         do {
-            (data, response) = try await session.data(for: urlRequest)
+            return try await lookup.value
         } catch {
-            throw GrafanaAPIError.networkError(error)
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GrafanaAPIError.invalidResponse
-        }
-
-        switch httpResponse.statusCode {
-        case 200..<300:
-            break
-        case 401:
-            throw GrafanaAPIError.unauthorized
-        case 403:
-            throw GrafanaAPIError.forbidden
-        case 404:
-            throw GrafanaAPIError.notFound
-        default:
-            throw GrafanaAPIError.serverError(httpResponse.statusCode)
-        }
-
-        do {
-            let decoder = JSONDecoder()
-            return try decoder.decode(T.self, from: data)
-        } catch {
-            throw GrafanaAPIError.decodingError(error)
+            if lookups[key] == lookup { lookups[key] = nil }
+            return nil
         }
     }
 }

@@ -46,56 +46,69 @@ struct DashboardMeta: Codable {
     let updatedBy: String?
 }
 
+/// Keep the complete document so metadata edits never discard plugin configuration.
 struct DashboardDetail: Codable {
-    let id: Int?
-    let uid: String?
+    let document: [String: JSONValue]
+
+    init(document: [String: JSONValue]) { self.document = document }
+    init(from decoder: Decoder) throws { document = try decoder.singleValueContainer().decode([String: JSONValue].self) }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(document)
+    }
+
+    var id: Int? { document["id"]?.int }
+    var uid: String? { document["uid"]?.string }
+    var title: String? { document["title"]?.string }
+    var description: String? { document["description"]?.string }
+    var tags: [String]? { document["tags"]?.decode() }
+    var panels: [Panel]? { document["panels"]?.decode() }
+    var rows: [Row]? { document["rows"]?.decode() }
+    var time: TimeRange? { document["time"]?.decode() }
+    var refresh: RefreshValue? { document["refresh"]?.decode() }
+    var templating: Templating? { document["templating"]?.decode() }
+
+    var allPanels: [Panel] { sections.flatMap(\.panels) }
+    var hasNativeAnnotations: Bool {
+        (document["annotations"]?["list"]?.array ?? []).contains { $0["enable"]?.bool != false }
+    }
+    var allowsNativeRendering: Bool {
+        // Built-in dashboard annotations can be fetched through the annotations API.
+        // Custom annotation queries still need Grafana's datasource evaluation context.
+        (document["annotations"]?["list"]?.array ?? []).filter { $0["enable"]?.bool != false }.allSatisfy {
+            $0["builtIn"]?.int == 1 && ($0["target"]?["type"]?.string ?? "dashboard") == "dashboard"
+                && ($0["target"]?["tags"]?.array ?? []).isEmpty
+        }
+    }
+
+    var sections: [DashboardSection] {
+        var sections = [DashboardSection(id: "overview", title: nil, panels: [])]
+        for panel in panels ?? [] {
+            if panel.type == "row" {
+                sections.append(DashboardSection(id: "row-\(panel.id)", title: panel.displayTitle, panels: panel.panels ?? []))
+            } else {
+                sections[sections.count - 1].panels.append(panel)
+            }
+        }
+        for (index, row) in (rows ?? []).enumerated() {
+            sections.append(DashboardSection(id: "legacy-\(index)", title: row.title, panels: row.panels ?? []))
+        }
+        return sections.filter { !$0.panels.isEmpty }
+    }
+
+    func updatingMetadata(title: String, description: String, tags: [String]) -> [String: JSONValue] {
+        var updated = document
+        updated["title"] = .string(title)
+        updated["description"] = .string(description)
+        updated["tags"] = .array(tags.map(JSONValue.string))
+        return updated
+    }
+}
+
+struct DashboardSection: Identifiable {
+    let id: String
     let title: String?
-    let description: String?
-    let tags: [String]?
-    let panels: [Panel]?
-    let rows: [Row]?
-    let time: TimeRange?
-    let refresh: RefreshValue?
-    let templating: Templating?
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decodeIfPresent(Int.self, forKey: .id)
-        uid = try container.decodeIfPresent(String.self, forKey: .uid)
-        title = try container.decodeIfPresent(String.self, forKey: .title)
-        description = try container.decodeIfPresent(String.self, forKey: .description)
-        tags = try container.decodeIfPresent([String].self, forKey: .tags)
-        panels = try container.decodeIfPresent([Panel].self, forKey: .panels)
-        rows = try container.decodeIfPresent([Row].self, forKey: .rows)
-        time = try container.decodeIfPresent(TimeRange.self, forKey: .time)
-        refresh = try container.decodeIfPresent(RefreshValue.self, forKey: .refresh)
-        // Never let a malformed template variable fail the whole dashboard:
-        // decode templating leniently and drop to nil on any error.
-        templating = (try? container.decodeIfPresent(Templating.self, forKey: .templating)) ?? nil
-    }
-
-    var allPanels: [Panel] {
-        var result: [Panel] = []
-        if let panels = panels {
-            for panel in panels {
-                if panel.type == "row" {
-                    if let nested = panel.panels {
-                        result.append(contentsOf: nested)
-                    }
-                } else {
-                    result.append(panel)
-                }
-            }
-        }
-        if let rows = rows {
-            for row in rows {
-                if let rowPanels = row.panels {
-                    result.append(contentsOf: rowPanels)
-                }
-            }
-        }
-        return result
-    }
+    var panels: [Panel]
 }
 
 enum RefreshValue: Codable {
@@ -133,25 +146,29 @@ struct Row: Codable {
 }
 
 struct Panel: Codable, Identifiable {
-    let id: Int
-    let title: String?
-    let type: String?
-    let description: String?
-    let gridPos: GridPos?
-    let panels: [Panel]?
-    let targets: [Target]?
-    let datasource: FlexibleDatasource?
-
+    let document: [String: JSONValue]
+    init(document: [String: JSONValue]) { self.document = document }
+    init(from decoder: Decoder) throws { document = try decoder.singleValueContainer().decode([String: JSONValue].self) }
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(document)
+    }
+    var id: Int { document["id"]?.int ?? 0 }
+    var title: String? { document["title"]?.string }
+    var type: String? { document["type"]?.string }
+    var isNumberPanel: Bool { type == "stat" || type == "singlestat" }
+    var description: String? { document["description"]?.string }
+    var gridPos: GridPos? { document["gridPos"]?.decode() }
+    var panels: [Panel]? { document["panels"]?.decode() }
+    var targets: [Target]? { document["targets"]?.decode() }
+    var datasource: FlexibleDatasource? { document["datasource"]?.decode() }
+    var options: [String: JSONValue] { document["options"]?.object ?? [:] }
+    var fieldDefaults: [String: JSONValue] { document["fieldConfig"]?["defaults"]?.object ?? [:] }
     var displayTitle: String {
-        let t = title ?? ""
-        return t.isEmpty ? "Panel \(id)" : t
+        guard let title, !title.isEmpty else { return "Panel \(id)" }
+        return title
     }
-
-    var isVisualization: Bool {
-        guard let type = type else { return false }
-        let nonVisual = ["row", "text"]
-        return !nonVisual.contains(type)
-    }
+    var isVisualization: Bool { type != nil && type != "row" && type != "text" }
 }
 
 struct GridPos: Codable {
@@ -524,17 +541,7 @@ struct DashboardSaveRequest: Codable {
     let overwrite: Bool
 }
 
-struct DashboardSavePayload: Codable {
-    let id: Int?
-    let uid: String?
-    let title: String?
-    let description: String?
-    let tags: [String]?
-    let panels: [Panel]?
-    let time: TimeRange?
-    let refresh: RefreshValue?
-    let version: Int?
-}
+typealias DashboardSavePayload = [String: JSONValue]
 
 struct DashboardSaveResponse: Codable {
     let id: Int?
@@ -748,6 +755,11 @@ struct ServerConnection: Codable, Identifiable, Hashable {
     var url: String
     var apiKey: String
     var useServiceAccount: Bool
+    /// Percent-encoded path Grafana is served from ("" at the host root), set once
+    /// a health check has confirmed it. Nil until the first successful connection.
+    var basePath: String?
+    /// SHA-256 of a certificate the user accepted although the system doesn't trust it.
+    var certificateFingerprint: String?
 
     init(id: UUID = UUID(), name: String = "", url: String = "https://play.grafana.org", apiKey: String = "", useServiceAccount: Bool = true) {
         self.id = id
@@ -757,22 +769,115 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         self.useServiceAccount = useServiceAccount
     }
 
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        url = try c.decode(String.self, forKey: .url)
+        apiKey = try c.decode(String.self, forKey: .apiKey)
+        useServiceAccount = try c.decode(Bool.self, forKey: .useServiceAccount)
+        // Connections saved before subpath support were always verified at the
+        // host root, even when the user had pasted a dashboard URL.
+        basePath = try c.decodeIfPresent(String.self, forKey: .basePath) ?? ""
+        certificateFingerprint = try c.decodeIfPresent(String.self, forKey: .certificateFingerprint)
+    }
+
     var displayName: String {
         name.isEmpty ? url : name
     }
 
+    /// Where Grafana is served from, without a trailing slash.
     var baseURL: URL? {
+        guard let parsed = parsedURL else { return nil }
+        return Self.baseURL(parsed, path: basePath ?? Self.prefixes(of: parsed)[0])
+    }
+
+    /// Paths Grafana might be served from. Users can paste a subpath
+    /// (`/grafana`) or any Grafana page (`/grafana/d/abc/home`), and the two can't
+    /// be told apart by name, so connecting probes each prefix, longest first.
+    var basePathCandidates: [String] {
+        guard let parsed = parsedURL else { return [] }
+        let prefixes = Self.prefixes(of: parsed)
+        guard let basePath else { return prefixes }
+        return [basePath] + prefixes.filter { $0 != basePath }
+    }
+
+    /// Whether a page reached during browser sign-in means Grafana finished it.
+    static func isSignedInPage(_ url: URL, baseURL: URL) -> Bool {
+        let base = baseURL.path
+        var path = url.path
+        if !base.isEmpty && base != "/" {
+            guard path == base || path.hasPrefix(base + "/") else { return false }
+            path.removeFirst(base.count)
+        }
+        return !path.hasPrefix("/login") && !path.contains("/auth/") && !path.contains("/oauth/")
+    }
+
+    private var parsedURL: URLComponents? {
         var urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if !urlString.hasPrefix("http://") && !urlString.hasPrefix("https://") {
             urlString = "https://" + urlString
         }
-        // Strip any path/query/fragment so users can paste any Grafana URL
-        // (e.g. https://play.grafana.org/dashboards → https://play.grafana.org)
-        guard let parsed = URLComponents(string: urlString) else { return nil }
+        return URLComponents(string: urlString)
+    }
+
+    private static func baseURL(_ parsed: URLComponents, path: String) -> URL? {
         var components = URLComponents()
         components.scheme = parsed.scheme
         components.host = parsed.host
         components.port = parsed.port
+        components.percentEncodedPath = path
         return components.url
+    }
+
+    /// "/a/b" → ["/a/b", "/a", ""]
+    private static func prefixes(of parsed: URLComponents) -> [String] {
+        let segments = parsed.percentEncodedPath.split(separator: "/")
+        return (0...segments.count).reversed().map { count in
+            segments.prefix(count).map { "/" + $0 }.joined()
+        }
+    }
+}
+
+// MARK: - Lossless JSON documents
+
+indirect enum JSONValue: Codable, Equatable, Sendable {
+    case object([String: JSONValue]), array([JSONValue]), string(String)
+    case integer(Int64), number(Double), bool(Bool), null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Int64.self) { self = .integer(v) }
+        else if let v = try? c.decode(Double.self) { self = .number(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .object(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .string(let v): try c.encode(v)
+        case .integer(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+    var object: [String: JSONValue]? { if case .object(let v) = self { return v }; return nil }
+    var array: [JSONValue]? { if case .array(let v) = self { return v }; return nil }
+    var string: String? { if case .string(let v) = self { return v }; return nil }
+    var bool: Bool? { if case .bool(let v) = self { return v }; return nil }
+    var double: Double? {
+        switch self { case .integer(let v): return Double(v); case .number(let v): return v; default: return nil }
+    }
+    var int: Int? { double.flatMap { Int(exactly: $0) } }
+    subscript(_ key: String) -> JSONValue? { object?[key] }
+    func decode<T: Decodable>() -> T? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 }

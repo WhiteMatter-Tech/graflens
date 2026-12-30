@@ -3,6 +3,9 @@ import SwiftUI
 struct ServerSwitcherMenu: View {
     @EnvironmentObject var connectionManager: ConnectionManager
 
+    @State private var switchError: String?
+    @State private var trustRequest: CertificateTrustRequest?
+
     var body: some View {
         Menu {
             if let active = connectionManager.activeConnection {
@@ -45,6 +48,12 @@ struct ServerSwitcherMenu: View {
             .background(.regularMaterial)
             .clipShape(Capsule())
         }
+        .alert("Couldn't switch server", isPresented: Binding(get: { switchError != nil }, set: { if !$0 { switchError = nil } })) {
+            Button("OK") { switchError = nil }
+        } message: { Text(switchError ?? "") }
+        .sheet(item: $trustRequest) { request in
+            CertificateTrustView(request: request, onTrust: switchTo)
+        }
     }
 
     private func switchTo(_ connection: ServerConnection) {
@@ -53,7 +62,13 @@ struct ServerSwitcherMenu: View {
             do {
                 try await connectionManager.connect(to: connection)
                 HapticManager.success()
+            } catch is CancellationError {
+                return
+            } catch GrafanaAPIError.untrustedCertificate(let certificate) {
+                trustRequest = CertificateTrustRequest(connection: connection, certificate: certificate)
+                HapticManager.error()
             } catch {
+                switchError = error.localizedDescription
                 HapticManager.error()
             }
         }

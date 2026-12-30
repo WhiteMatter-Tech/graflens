@@ -7,7 +7,17 @@ class WebAuthManager: ObservableObject {
 
     let dataStore: WKWebsiteDataStore
 
-    private let authCheckKey = "webAuthCompleted"
+    @Published var sessionRevision = 0
+    private var authCheckKey = "webAuthCompleted-unscoped"
+    /// Applies the active connection's accepted certificate to its web pages.
+    private(set) var trustPolicy: ServerTrustPolicy?
+
+    func selectConnection(_ connection: ServerConnection?) {
+        trustPolicy = connection.map(ServerTrustPolicy.init)
+        authCheckKey = "webAuthCompleted-" + (connection?.id.uuidString ?? "none")
+        isAuthenticated = UserDefaults.standard.bool(forKey: authCheckKey)
+        sessionRevision += 1
+    }
 
     init() {
         self.dataStore = WKWebsiteDataStore.default()
@@ -21,6 +31,7 @@ class WebAuthManager: ObservableObject {
     }
 
     func markAuthenticated() {
+        sessionRevision += 1
         isAuthenticated = true
         UserDefaults.standard.set(true, forKey: authCheckKey)
     }
