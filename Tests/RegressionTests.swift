@@ -32,6 +32,64 @@ struct RegressionTests {
         }
     }
 
+    static func bandwidth() throws {
+        let doc = try json(#"""
+        {"type":"timeseries","links":[{"url":"?from=$__from"}],
+         "fieldConfig":{"defaults":{"unit":"bps","color":{"mode":"palette-classic"}},"overrides":[{"properties":[{"id":"color"}]}]},
+         "targets":[{"refId":"B","expr":"sent","range":true,"legendFormat":"Transmit"},
+                    {"refId":"A","expr":"received","range":true,"legendFormat":"Receive"}]}
+        """#).object!
+        let queries = try BandwidthSource.Queries(Panel(document: doc))
+        check(queries.history.document["targets"] == doc["targets"], "Preserve the WAN range targets")
+        for (panel, expression) in [(queries.download, "received"), (queries.upload, "sent")] {
+            let target = panel.document["targets"]?.array?.first
+            check(target?["expr"]?.string == expression, "Direction must follow legend, not array order")
+            check(target?["instant"]?.bool == true && target?["range"]?.bool == false, "Evaluate at now")
+            check(NativePanelConfiguration.supported(panel) != nil, "Instant query must use the native path")
+        }
+        for change in [
+            ["fieldConfig": try json(#"{"defaults":{"unit":"Bps"}}"#)],
+            ["fieldConfig": try json(#"{"defaults":{"unit":"bps"},"overrides":[{"properties":[{"id":"unit"}]}]}"#)],
+            ["transformations": try json(#"[{"id":"reduce"}]"#)],
+            ["targets": try json(#"[{"refId":"A","expr":"x","legendFormat":"Receive"},{"refId":"A","expr":"y","legendFormat":"Transmit"}]"#)],
+            ["targets": try json(#"[{"refId":"A","expr":"x","legendFormat":"Receive"},{"refId":"B","expr":"y","legendFormat":"Receive"}]"#)]
+        ] {
+            let panel = Panel(document: doc.merging(change) { _, value in value })
+            check((try? BandwidthSource.Queries(panel)) == nil, "Refuse incompatible or ambiguous WAN data")
+        }
+
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        func line(_ name: String, _ points: [(Double, Double?)]) -> NativeSeries {
+            NativeSeries(id: name, name: name, samples: points.map {
+                NativeSample(timestamp: end.addingTimeInterval($0.0), value: $0.1)
+            })
+        }
+        func result(_ lines: NativeSeries...) -> NativePanelResult {
+            NativePanelResult(series: lines, from: end.addingTimeInterval(-86_400), to: end, loadedAt: end)
+        }
+        let rx = line("Receive", [(-86401, 999), (-86400, 50), (-86100, 80), (-900, 20),
+                                  (-600, nil), (-300, 30), (0, 40), (1, 200)])
+        let tx = line("Transmit", [(-300, 1), (0, 2)])
+        let sample = Bandwidth(download: result(line("Receive", [(0, 0)])),
+                               upload: result(line("Transmit", [(0, 1_000_000)])), history: result(tx, rx))
+        check(sample.download.current == 0 && sample.upload.current == 1_000_000, "Preserve zero and units")
+        check(sample.download.runs.map(\.count) == [2, 1, 2], "Keep gaps, nulls and 24h boundaries")
+        check(sample.download.peak == 80 && sample.upload.peak == 2, "Keep independent peaks")
+        check(MetricFormat.string(sample.upload.current, unit: "bps") == "1 Mbit/s", "Decimal network units")
+        for value in [(-121.0, 10.0 as Double?), (0, nil), (0, -1), (1, 5)] {
+            let missing = Bandwidth(download: result(line("Receive", [value])), upload: nil, history: result(tx, rx))
+            check(missing.download.current == nil && missing.upload.current == nil, "Never backfill from history")
+        }
+        let ambiguous = Bandwidth(download: result(rx, rx), upload: result(line("Receive", [(0, 42)])),
+                                  history: result(tx, rx, rx))
+        check(ambiguous.download.runs.isEmpty && ambiguous.upload.peak == 2, "Reject ambiguous direction only")
+        check(ambiguous.download.current == nil && ambiguous.upload.current == nil, "Reject mismatched frames")
+        let cached = try JSONDecoder().decode(Bandwidth.self, from: JSONEncoder().encode(sample))
+        check(cached.isUsable(at: end) && cached.upload.current == 1_000_000, "Round-trip the cache")
+        check(!cached.isUsable(at: end.addingTimeInterval(86_400)), "Expire the cache after a day")
+        check(!cached.isUsable(at: end.addingTimeInterval(-1)), "Reject future caches")
+    }
+
     static func nativeLinks() {
         let origin = URL(string: "https://metrics.example.org:7443")!
         let start = Date(timeIntervalSince1970: 12.5)
@@ -104,7 +162,9 @@ struct RegressionTests {
     static func main() throws {
         try nativeSelectors()
         nativeLinks()
+        try fleetPower()
         widgetLinks()
+        try bandwidth()
         try instantStats()
         try nativeDisplayOptions()
         try basicBarGauge()
@@ -454,6 +514,31 @@ struct RegressionTests {
             _ = try readings(multiple, frame)
             fatalError("An instant target with multiple rows must fall back")
         } catch NativePanelError.unsupported { checks += 1 }
+    }
+
+    static func fleetPower() throws {
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        func series(_ values: [(Double, Double?)], copies: Int = 1) -> NativePanelResult {
+            let samples = values.map { NativeSample(timestamp: end.addingTimeInterval($0.0), value: $0.1) }
+            let data = NativeSeries(id: "A", name: "Total", samples: samples)
+            return NativePanelResult(series: Array(repeating: data, count: copies),
+                                     from: end.addingTimeInterval(-86_400), to: end, loadedAt: end)
+        }
+        let trend = series([(-86_401, 999), (-86_400, 40), (-86_100, 50), (-1200, 60),
+                            (-900, nil), (-600, 20), (-300, 30), (0, 40), (1, 200)])
+        let good = FleetPower(instant: series([(0, 55)]), history: trend)
+        check(good.watts == 55 && good.peak == 60, "Instant total and 24-hour peak must be independent")
+        check(good.runs.map(\.count) == [2, 1, 3], "Graph must clip the window and split gaps and nulls")
+        check(good.runs.first?.first?.date == end.addingTimeInterval(-86400), "First point off by one day")
+        check(FleetPower(instant: nil, history: trend).watts == nil, "History must not backfill a missing stat")
+        check(FleetPower(instant: series([(-30, 50), (0, nil)]), history: trend).watts == nil, "Null is unavailable")
+        check(FleetPower(instant: series([(-180, 50)]), history: nil).watts == nil, "Old stat presented as current")
+        check(FleetPower(instant: series([(0, 0)]), history: nil).watts == 0, "Zero watts is a valid sample")
+        let ambiguous = series([(0, 40)], copies: 2)
+        let missing = FleetPower(instant: ambiguous, history: ambiguous)
+        check(missing.watts == nil && missing.runs.isEmpty, "Do not sum or select ambiguous series")
+        let restored = try JSONDecoder().decode(FleetPower.self, from: JSONEncoder().encode(good))
+        check(restored.asOf == end && restored.peak == 60 && restored.watts == 55, "Cache must retain original time")
     }
 
     static func serverConnections() throws {
