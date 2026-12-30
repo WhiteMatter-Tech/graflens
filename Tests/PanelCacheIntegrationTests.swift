@@ -238,6 +238,75 @@ import WebKit
         try check(try await counts()["layout"] == 2, "A terminated content process gets one recovery")
         unmount()
         layout.invalidate()
+        try await failurePageChecks(auth: auth)
+        try await pacingChecks(auth: auth)
+    }
+
+    private func failurePageChecks(auth: WebAuthManager) async throws {
+        func open(_ page: String, timeout: TimeInterval = 30) -> PanelWebState {
+            let state = PanelWebState(renderTimeout: timeout, queue: PanelLoadQueue())
+            mount(state, auth: auth, url: URL(string: base + page)!, id: UUID())
+            return state
+        }
+        let spinner = open("/render-spinner")
+        try await wait("spinner page navigation") { spinner.webView?.url != nil && spinner.webView?.isLoading == false }
+        try await Task.sleep(for: .milliseconds(700))
+        try check(spinner.isLoading && spinner.loadedAt == nil, "Grafana's loading placeholder isn't a drawn panel")
+        try await wait("panel after spinner") { spinner.loadedAt != nil }
+        try check(spinner.error == nil, "The panel completes once Grafana replaces its placeholder")
+        spinner.invalidate()
+
+        let once = open("/render-failure-once")
+        try await wait("recovery from a failure page") { once.loadedAt != nil }
+        try check(try await counts()["failure-once"] == 2, "Grafana's 'Failed to load' page is retried automatically")
+        once.invalidate()
+
+        let failing = open("/render-failure")
+        try await wait("persistent failure page") { failing.error != nil }
+        try check(try await counts()["failure"] == 2 && failing.loadedAt == nil, "A persistent failure page becomes an error after one retry")
+        failing.invalidate()
+
+        let warning = open("/render-warning")
+        try await wait("panel with an alert") { warning.loadedAt != nil }
+        try check(try await counts()["warning"] == 1, "An alert beside a drawn panel doesn't reload it")
+        warning.invalidate()
+        unmount()
+    }
+
+    private func pacingChecks(auth: WebAuthManager) async throws {
+        func column(_ states: [PanelWebState], page: String) {
+            let ids = states.map { _ in UUID() }
+            window?.rootViewController = UIHostingController(rootView: ScrollView {
+                VStack { ForEach(states.indices, id: \.self) { index in
+                    GrafanaPanelWebView(url: URL(string: self.base + page + "?\(index)")!, requestID: ids[index],
+                        webAuthManager: auth, state: states[index]).frame(height: 400)
+                } }
+            })
+        }
+        let queue = PanelLoadQueue(limit: 3)
+        let states = (0..<9).map { _ in PanelWebState(queue: queue) }
+        column(states, page: "/render-paced")
+        var peak = 0, peakBeforeFirst = 0, order: [Int] = []
+        try await wait("every paced panel") {
+            peak = max(peak, queue.activeCount)
+            for index in states.indices where states[index].loadedAt != nil && !order.contains(index) { order.append(index) }
+            if order.isEmpty { peakBeforeFirst = max(peakBeforeFirst, queue.activeCount) }
+            return order.count == states.count
+        }
+        try check(peak == 3, "No more than the limit load at once (peak \(peak))")
+        try check(order.first == 0 && peakBeforeFirst == 1, "The first visible panel loads alone, ahead of the rest (order \(order))")
+        try check(order.last! >= 6, "Panels furthest below the fold load last, without scrolling (order \(order))")
+        try check(try await counts()["paced"] == 9 && queue.activeCount == 0, "Each paced panel loads once and returns its slot")
+        states.forEach { $0.invalidate() }
+
+        let stalled = PanelLoadQueue(limit: 1, maximumHold: .milliseconds(500))
+        let stuck = (0..<3).map { _ in PanelWebState(queue: stalled) }
+        column(stuck, page: "/render-stuck")
+        try await wait("stalled panels all start") { stuck.allSatisfy { $0.webView?.url != nil } }
+        try check(stuck.allSatisfy { $0.isLoading }, "A panel that never draws can't block the others")
+        stuck.forEach { $0.invalidate() }
+        try check(stalled.activeCount == 0, "Leaving a dashboard returns every slot")
+        unmount()
     }
 }
 

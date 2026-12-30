@@ -103,6 +103,85 @@ struct PanelLoadRequest: Equatable {
     }
 }
 
+/// Limits how many embedded Grafana pages start at once.
+///
+/// Each page boots the whole Grafana front end: around 80 files and a dozen API
+/// calls. Started together, a large dashboard's pages all miss the cache, share
+/// a handful of connections, and stay blank until the last one finishes. The
+/// first page runs alone to fill the shared cache; the rest follow in small
+/// batches, nearest the visible area first, without needing to be scrolled to.
+/// A slow page gives up its slot after `maximumHold` so it can't stall the rest.
+@MainActor final class PanelLoadQueue {
+    static let shared = PanelLoadQueue()
+
+    private final class Entry {
+        weak var state: PanelWebState?
+        init(_ state: PanelWebState) { self.state = state }
+    }
+
+    private let limit: Int
+    private let maximumHold: Duration
+    private var waiting: [Entry] = []
+    private var loading: [Entry] = []
+    /// The server whose front end is cached. Another server starts over.
+    private var warmOrigin: String?
+
+    init(limit: Int = 4, maximumHold: Duration = .seconds(15)) {
+        self.limit = max(1, limit)
+        self.maximumHold = maximumHold
+    }
+
+    var activeCount: Int { loading.filter { $0.state != nil }.count }
+
+    /// Calls `beginLoading` on the state once a slot is free. Asking again while
+    /// waiting changes nothing; asking while loading keeps the slot.
+    func request(_ state: PanelWebState) {
+        if loading.contains(where: { $0.state === state }) { state.beginLoading(); return }
+        if !waiting.contains(where: { $0.state === state }) { waiting.append(Entry(state)) }
+        startNext()
+    }
+
+    /// Gives the slot back. `loaded` is the server whose front end has been fetched.
+    func finish(_ state: PanelWebState, loaded origin: String? = nil) {
+        if let origin { warmOrigin = origin }
+        let count = loading.count + waiting.count
+        loading.removeAll { $0.state === state }
+        waiting.removeAll { $0.state === state }
+        if origin != nil || count != loading.count + waiting.count { startNext() }
+    }
+
+    /// A page that went away without finishing must not keep its slot.
+    func prune() {
+        loading.removeAll { $0.state == nil }
+        waiting.removeAll { $0.state == nil }
+        startNext()
+    }
+
+    private func startNext() {
+        loading.removeAll { $0.state == nil }
+        waiting.removeAll { $0.state == nil }
+        while let next = waiting.min(by: { ($0.state?.distanceFromView ?? .infinity) < ($1.state?.distanceFromView ?? .infinity) }),
+              let state = next.state {
+            let allowed = state.pendingOrigin == warmOrigin ? limit : 1
+            guard loading.count < allowed else { return }
+            waiting.removeAll { $0 === next }
+            loading.append(next)
+            releaseLater(next, origin: state.pendingOrigin)
+            state.beginLoading()
+        }
+    }
+
+    private func releaseLater(_ entry: Entry, origin: String?) {
+        Task { [weak self, maximumHold] in
+            try? await Task.sleep(for: maximumHold)
+            guard let self, self.loading.contains(where: { $0 === entry }) else { return }
+            self.loading.removeAll { $0 === entry }
+            self.warmOrigin = origin
+            self.startNext()
+        }
+    }
+}
+
 @MainActor final class PanelWebState: NSObject, ObservableObject, WKNavigationDelegate {
     @Published var isLoading = true
     @Published var error: String?
@@ -114,15 +193,33 @@ struct PanelLoadRequest: Equatable {
     private var pendingRequest: (url: URL, id: UUID)?
     private var currentURL: URL?
     private var recoveryCount = 0
+    private var isRecovering = false
     private var readinessTask: Task<Void, Never>?
     private let renderTimeout: TimeInterval
+    private let queue: PanelLoadQueue
 
-    init(renderTimeout: TimeInterval = 30) {
+    init(renderTimeout: TimeInterval = 30, queue: PanelLoadQueue? = nil) {
         self.renderTimeout = renderTimeout
+        self.queue = queue ?? .shared
         super.init()
     }
 
-    deinit { readinessTask?.cancel() }
+    deinit {
+        readinessTask?.cancel()
+        let queue = queue
+        Task { @MainActor in queue.prune() }
+    }
+
+    fileprivate var pendingOrigin: String? { (pendingRequest?.url ?? currentURL).map(Self.origin) }
+
+    private static func origin(_ url: URL) -> String { "\(url.scheme ?? "")://\(url.host ?? ""):\(url.port ?? 0)" }
+
+    /// Zero on screen, otherwise how far the page would have to scroll.
+    fileprivate var distanceFromView: CGFloat {
+        guard let webView, let window = webView.window else { return .infinity }
+        let frame = webView.convert(webView.bounds, to: window)
+        return max(0, frame.minY - window.bounds.maxY, window.bounds.minY - frame.maxY)
+    }
 
     func makeWebView(auth: WebAuthManager) -> WKWebView {
         if let webView { return webView }
@@ -152,13 +249,31 @@ struct PanelLoadRequest: Equatable {
         Task { @MainActor [weak self] in self?.startPendingRequest() }
     }
 
+    private var isReadyToLoad: Bool {
+        guard let webView, webView.window != nil, let host = webView.superview else { return false }
+        return host.bounds.size == webView.bounds.size && webView.bounds.width > 1 && webView.bounds.height > 1
+    }
+
     private func startPendingRequest() {
-        guard let webView, webView.window != nil, let host = webView.superview,
-              host.bounds.size == webView.bounds.size,
-              webView.bounds.width > 1, webView.bounds.height > 1,
-              let pending = pendingRequest else { return }
+        guard isReadyToLoad, let pending = pendingRequest else { return }
+        guard requestID != pending.id else { pendingRequest = nil; return }
+        queue.request(self)
+    }
+
+    /// Called by the queue when it's this page's turn.
+    fileprivate func beginLoading() {
+        guard let webView else { queue.finish(self); return }
+        guard let pending = pendingRequest else {
+            // Its turn to reload after a failure.
+            guard let currentURL, isRecovering else { return }
+            isRecovering = false
+            navigation = webView.load(URLRequest(url: currentURL))
+            return
+        }
+        // It can leave the window while waiting; reattachment queues it again.
+        guard isReadyToLoad else { queue.finish(self); return }
         pendingRequest = nil
-        guard requestID != pending.id else { return }
+        isRecovering = false
         readinessTask?.cancel()
         requestID = pending.id
         currentURL = pending.url
@@ -180,6 +295,8 @@ struct PanelLoadRequest: Equatable {
         pendingRequest = nil
         currentURL = nil
         recoveryCount = 0
+        isRecovering = false
+        queue.finish(self)
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView = nil
@@ -202,9 +319,7 @@ struct PanelLoadRequest: Equatable {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, navigation === self.navigation else { return }
         if webView.url?.path.contains("/login") == true {
-            isLoading = false
-            error = "Sign in to Grafana from the dashboard menu, then refresh this panel."
-            loadedAt = nil
+            stop(with: "Sign in to Grafana from the dashboard menu, then refresh this panel.")
             return
         }
         checkForRenderedContent(webView, navigation: navigation)
@@ -216,20 +331,28 @@ struct PanelLoadRequest: Equatable {
         readinessTask = Task { @MainActor [weak self, weak webView] in
             while !Task.isCancelled {
                 guard let webView else { return }
-                let painted = (try? await webView.evaluateJavaScript(Self.visibleContentProbe)) as? Bool ?? false
+                let content = ((try? await webView.evaluateJavaScript(Self.visibleContentProbe)) as? String)
+                    .flatMap(PageContent.init) ?? .pending
                 guard !Task.isCancelled else { return }
-                if self?.acceptRenderProbe(painted, navigation: navigation, deadline: deadline) != false { return }
+                if self?.acceptRenderProbe(content, navigation: navigation, deadline: deadline) != false { return }
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
             }
         }
     }
 
-    private func acceptRenderProbe(_ painted: Bool, navigation: WKNavigation?, deadline: Date) -> Bool {
+    private enum PageContent: String { case pending, painted, failed }
+
+    private func acceptRenderProbe(_ content: PageContent, navigation: WKNavigation?, deadline: Date) -> Bool {
         guard navigation === self.navigation, error == nil else { return true }
-        if painted {
+        if content == .painted {
             isLoading = false
             loadedAt = Date()
             readinessTask = nil
+            queue.finish(self, loaded: currentURL.map(Self.origin))
+            return true
+        }
+        if content == .failed {
+            recoverBlankPage("Grafana couldn't load this panel. Check the connection and try again.")
             return true
         }
         if Date() >= deadline {
@@ -242,30 +365,43 @@ struct PanelLoadRequest: Equatable {
     private func recoverBlankPage(_ message: String) {
         readinessTask?.cancel()
         readinessTask = nil
-        guard recoveryCount < 1, let webView, let currentURL else {
-            isLoading = false; error = message; loadedAt = nil
+        guard recoveryCount < 1, webView != nil, currentURL != nil else {
+            stop(with: message)
             return
         }
         // One recovery per explicit request. Scrolling never resets this budget.
         recoveryCount += 1
+        isRecovering = true
         reset()
-        navigation = webView.load(URLRequest(url: currentURL))
+        queue.request(self)
     }
 
+    private func stop(with message: String) {
+        readinessTask?.cancel()
+        readinessTask = nil
+        isLoading = false; error = message; loadedAt = nil
+        queue.finish(self, loaded: currentURL.map(Self.origin))
+    }
+
+    /// Grafana shows its own spinner while it boots, and an error page when it
+    /// can't fetch the dashboard. Neither is a drawn panel.
     private static let visibleContentProbe = #"""
     (() => {
-        if (!document.body || innerWidth < 2 || innerHeight < 2) return false;
-        const candidates = [document.body, ...document.body.querySelectorAll('*')];
-        for (const el of candidates) {
+        if (!document.body || innerWidth < 2 || innerHeight < 2) return 'pending';
+        const ignored = 'script,style,template,#splash-screen,.preloader,[role="status"],[data-testid="Spinner"],[role="alert"],[data-testid*="Alert"]';
+        let failed = false;
+        for (const el of [document.body, ...document.body.querySelectorAll('*')]) {
             const r = el.getBoundingClientRect();
             if (r.width < 2 || r.height < 2 || r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) continue;
             const style = getComputedStyle(el);
             if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) continue;
-            if (el.closest('script,style,template,#splash-screen,.preloader')) continue;
-            if (el.matches('canvas,svg,img,input')) return true;
-            if (Array.from(el.childNodes).some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) return true;
+            if (el.matches('[role="alert"],[data-testid*="Alert error"]')) failed = true;
+            if (el.closest(ignored)) continue;
+            if (el.matches('canvas,svg,img,input')) return 'painted';
+            const spinning = Array.from(el.children).some(child => child.matches('[data-testid="Spinner"]'));
+            if (!spinning && Array.from(el.childNodes).some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim())) return 'painted';
         }
-        return false;
+        return failed ? 'failed' : 'pending';
     })()
     """#
 
@@ -273,19 +409,15 @@ struct PanelLoadRequest: Equatable {
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fail(navigation, error: error) }
     private func fail(_ navigation: WKNavigation?, error: Error) {
         guard navigation === self.navigation, (error as NSError).code != NSURLErrorCancelled else { return }
-        readinessTask?.cancel()
-        isLoading = false
-        if self.error == nil { self.error = error.localizedDescription }
-        loadedAt = nil
+        stop(with: self.error ?? error.localizedDescription)
     }
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         guard webView === self.webView else { decisionHandler(.cancel); return }
         if navigationResponse.isForMainFrame, let response = navigationResponse.response as? HTTPURLResponse, response.statusCode >= 400 {
-            isLoading = false; loadedAt = nil
-            error = response.statusCode == 401 || response.statusCode == 403
+            stop(with: response.statusCode == 401 || response.statusCode == 403
                 ? "Sign in to Grafana from the dashboard menu, then refresh this panel."
-                : "Grafana returned an error (\(response.statusCode)). Try refreshing the panel."
+                : "Grafana returned an error (\(response.statusCode)). Try refreshing the panel.")
             decisionHandler(.cancel)
         } else { decisionHandler(.allow) }
     }
