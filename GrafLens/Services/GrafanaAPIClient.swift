@@ -259,55 +259,178 @@ actor GrafanaAPIClient {
 
     // MARK: - Native panel data
 
-    func queryNativePanel(_ panel: Panel, from: String, to: String = "now", annotationDashboardUID: String? = nil) async throws -> NativePanelResult {
-        guard NativePanelConfiguration.supported(panel) != nil else { throw NativePanelError.unsupported }
+    func queryNativePanel(_ panel: Panel, from: String, to: String = "now", annotationDashboardUID: String? = nil,
+                          now: Date = Date(), dayStart: Date? = nil) async throws -> NativePanelResult {
+        guard let configuration = NativePanelConfiguration.supported(panel) else { throw NativePanelError.unsupported }
         let targets = (panel.document["targets"]?.array ?? []).compactMap(\.object).filter { $0["hide"]?.bool != true }
-        guard !targets.isEmpty else { throw NativePanelError.unsupported }
         var queries: [JSONValue] = []
-        let now = Date()
-        guard let seconds = Self.relativeSeconds(from), to == "now" else { throw NativePanelError.unsupported }
-        let start = now.addingTimeInterval(-seconds)
+        guard let duration = Self.relativeSeconds(from), to == "now" else { throw NativePanelError.unsupported }
+        let start = dayStart ?? now.addingTimeInterval(-duration)
+        let seconds = now.timeIntervalSince(start)
+        guard seconds > 0, seconds <= 366 * 86400 else { throw NativePanelError.unsupported }
+        if let source = NativeEvents.Source(panel) {
+            let events: NativeEvents
+            let missing = panel.fieldDefaults["noValue"]?.string ?? "No data"
+            switch source {
+            case .logs(let ref, let limit):
+                guard var query = targets.first else { throw NativePanelError.unsupported }
+                query["datasource"] = query["datasource"] ?? panel.document["datasource"]
+                query["maxDataPoints"] = .integer(600)
+                query["intervalMs"] = .integer(Int64(max(1000, seconds * 1000 / 600)))
+                let data = try await dataFrames([.object(query)], from: start, to: now)
+                events = try NativeEvents.logs(data, ref: ref, limit: limit, missing: missing)
+            case .measurement(let channel, let field, let limit):
+                let frame = try await liveSnapshot(channel)
+                events = try NativeEvents.measurement(frame, field: field, limit: limit, missing: missing)
+            }
+            return NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), content: .events(events))
+        }
+        if panel.type == "text" {
+            guard let origin = connection.baseURL else { throw GrafanaAPIError.invalidURL }
+            let markdown = try NativeMarkdown.parse(panel, origin: origin, from: start, to: now)
+            return NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), content: .markdown(markdown))
+        }
+        guard !targets.isEmpty else { throw NativePanelError.unsupported }
+        let labelTable = panel.type == "table" && panel.document["transformations"]?.array?.first?["id"] == .string("labelsToFields")
+        let tabular = (panel.type == "table" && !labelTable) || panel.type == "barchart"
         for target in targets {
-            guard let expression = target["expr"]?.string, !expression.isEmpty, !expression.contains("$"),
-                  target["instant"]?.bool != true, target["range"]?.bool != false, target["exemplar"]?.bool != true,
-                  target["format"]?.string ?? "time_series" == "time_series" else { throw NativePanelError.unsupported }
+            let instant = target["instant"]?.bool == true
+            guard target["range"] == nil || target["range"]?.bool != nil,
+                  target["instant"] == nil || target["instant"]?.bool != nil,
+                  Self.supportsQueryMode(kind: panel.type, instant: instant, range: target["range"]?.bool),
+                  let expression = target["expr"]?.string, !expression.isEmpty,
+                  NativePanelConfiguration.isLiteralExpression(expression),
+                  target["exemplar"]?.bool != true,
+                  (target["format"]?.string ?? "time_series") == (tabular ? "table" : "time_series") else { throw NativePanelError.unsupported }
             let ds = target["datasource"] ?? panel.document["datasource"]
             guard let uid = ds?["uid"]?.string, !uid.contains("$"),
                   ds?["type"]?.string == "prometheus" else { throw NativePanelError.unsupported }
             var query = target
             query["datasource"] = ds
-            query["range"] = .bool(true)
-            query["instant"] = .bool(false)
+            query["range"] = .bool(!instant)
+            query["instant"] = .bool(instant)
             query["maxDataPoints"] = .integer(600)
-            query["intervalMs"] = .integer(Int64(Swift.max(seconds * 1000 / 600, 1000)))
+            let step = Panel.intervalSeconds(Int(seconds), panel: panel.document["interval"], target: target["interval"])
+            query["intervalMs"] = .integer(Int64(step.map { Double($0 * 1000) } ?? max(seconds * 1000 / 600, 1000)))
             queries.append(.object(query))
         }
-        let body: [String: JSONValue] = ["queries": .array(queries),
-            "from": .string(String(Int64(start.timeIntervalSince1970 * 1000))),
-            "to": .string(String(Int64(now.timeIntervalSince1970 * 1000)))]
-        let response: JSONValue = try await postRequest(path: "/api/ds/query", body: body)
+        let response = try await dataFrames(queries, from: start, to: now)
         // Field-level settings supplied by a datasource cannot silently override the native configuration.
-        for result in response["results"]?.object?.values ?? Dictionary<String, JSONValue>().values {
+        for (ref, result) in response["results"]?.object ?? [:] {
+            var defaults = panel.fieldDefaults
+            if let field = configuration.statFields.first(where: { $0.ref == ref }) {
+                defaults["unit"] = .string(field.unit)
+            }
             for frame in result["frames"]?.array ?? [] {
                 for field in frame["schema"]?["fields"]?.array ?? [] where field["type"]?.string == "number" {
                     let config = field["config"]?.object ?? [:]
                     for key in ["unit", "decimals", "min", "max", "mappings", "thresholds", "color", "custom"] {
-                        if let setting = config[key], setting != .null, setting != panel.fieldDefaults[key] { throw NativePanelError.unsupported }
+                        if let setting = config[key], setting != .null, setting != defaults[key] { throw NativePanelError.unsupported }
                     }
                 }
             }
         }
-        let series = try NativeFrameDecoder.decode(response, targets: targets)
-        // Stat and gauge reduction of multiple fields needs Grafana's own layout.
-        if panel.type != "timeseries", series.count > 1 { throw NativePanelError.unsupported }
-        var result = NativePanelResult(series: series, from: start, to: now, loadedAt: Date())
-        if panel.type == "timeseries", let uid = annotationDashboardUID {
+        if let group = configuration.statGroup {
+            let readings = try group.decode(response, targets: targets, configuration: configuration)
+            return NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), multiStats: readings)
+        }
+        if panel.type == "table" {
+            let table = try NativeTable.decode(response, targets: targets, panel: panel)
+            return NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), content: .table(table))
+        }
+        if panel.type == "barchart" {
+            let matrix = try NativeMatrix.decode(response, targets: targets, panel: panel)
+            return NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), content: .matrix(matrix))
+        }
+        var result: NativePanelResult
+        if panel.type == "state-timeline" {
+            let timeline = try NativeTimeline.decode(response, targets: targets, panel: panel, from: start, to: now, origin: connection.baseURL)
+            result = NativePanelResult(series: [], from: start, to: now, loadedAt: Date(), content: .timeline(timeline))
+        } else {
+            // Paginate broad selections. Reject the entire response above the memory limit.
+            let seriesLimit = panel.type == "timeseries" ? 1024 : (panel.type == "bargauge" ? 32 : 1)
+            var series = try NativeFrameDecoder.decode(response, targets: targets, limit: seriesLimit)
+            if panel.type == "timeseries" {
+                if let rename = NativeRenameByRegex.parse(panel.document["transformations"])?.first {
+                    series = try series.map { line in
+                        var renamed = line
+                        renamed.name = try rename.apply(to: line.name)
+                        return renamed
+                    }
+                    guard Set(series.map(\.name)).count == series.count else { throw NativePanelError.unsupported }
+                }
+            }
+            series = try configuration.applyingSeriesOverrides(to: series)
+            result = NativePanelResult(series: series, from: start, to: now, loadedAt: Date())
+        }
+        if panel.type == "timeseries" || panel.type == "state-timeline", let uid = annotationDashboardUID {
             let annotations = try await getAnnotations(dashboardUID: uid, from: Int64(start.timeIntervalSince1970 * 1000), to: Int64(now.timeIntervalSince1970 * 1000), limit: 1000)
             // Avoid claiming complete annotation support when the server truncated the result.
             guard annotations.count < 1000 else { throw NativePanelError.unsupported }
             result.annotations = annotations.filter { $0.panelId == nil || $0.panelId == 0 || $0.panelId == panel.id }
+            // The timeline inspector doesn't draw event markers. Preserve them in Grafana.
+            if panel.type == "state-timeline", !result.annotations.isEmpty { throw NativePanelError.unsupported }
         }
         return result
+    }
+
+    private func dataFrames(_ queries: [JSONValue], from: Date, to: Date) async throws -> JSONValue {
+        let body: [String: JSONValue] = ["queries": .array(queries),
+            "from": .string(String(Int64(from.timeIntervalSince1970 * 1000))),
+            "to": .string(String(Int64(to.timeIntervalSince1970 * 1000)))]
+        return try await postRequest(path: "/api/ds/query", body: body)
+    }
+
+    /// Fetch the initial Grafana Live measurement on each refresh. Keep no streaming
+    /// connection for an offscreen card. Never send the token to a dashboard-provided URL.
+    private func liveSnapshot(_ channel: String) async throws -> JSONValue {
+        guard let base = connection.baseURL, base.scheme == "https",
+              var endpoint = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            throw GrafanaAPIError.invalidURL
+        }
+        let org = try await getCurrentOrg()
+        endpoint.scheme = "wss"
+        endpoint.percentEncodedPath += "/api/live/ws"
+        guard let url = endpoint.url, org.id > 0 else { throw GrafanaAPIError.invalidURL }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.setValue(authHeaderValue, forHTTPHeaderField: "Authorization")
+        let socket = session.webSocketTask(with: request)
+        socket.maximumMessageSize = 4 * 1024 * 1024
+        socket.resume()
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { deadline.cancel(); socket.cancel(with: .normalClosure, reason: nil) }
+        return try await withTaskCancellationHandler {
+            try await socket.send(.string(#"{"id":1,"connect":{"name":"GrafLens"}}"#))
+            for _ in 0..<8 {
+                guard case .string(let message) = try await socket.receive() else { break }
+                for line in message.split(separator: "\n") {
+                    let reply = try JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))
+                    guard reply["error"] == nil else { throw GrafanaAPIError.invalidResponse }
+                    if reply["id"]?.int == 1, reply["connect"]?.object != nil {
+                        let subscription: JSONValue = .object(["id": .integer(2), "subscribe":
+                            .object(["channel": .string("\(org.id)/\(channel)")])])
+                        let data = try JSONEncoder().encode(subscription)
+                        try await socket.send(.string(String(decoding: data, as: UTF8.self)))
+                    } else if reply["id"]?.int == 2, let frame = reply["subscribe"]?["data"] {
+                        return frame
+                    } else if reply == .object([:]) {
+                        try await socket.send(.string("{}"))
+                    }
+                }
+            }
+            throw NativePanelError.invalidFrames
+        } onCancel: { socket.cancel(with: .goingAway, reason: nil) }
+    }
+
+    static func supportsQueryMode(kind: String?, instant: Bool, range: Bool?) -> Bool {
+        if kind == "table" { return instant && range != true }
+        if kind == "barchart" { return instant && range == false }
+        if instant && (kind == "stat" || kind == "state-timeline") { return range != true }
+        if instant { return (kind == "gauge" || kind == "bargauge") && range == false }
+        return range != false
     }
 
     static func relativeSeconds(_ from: String) -> TimeInterval? {

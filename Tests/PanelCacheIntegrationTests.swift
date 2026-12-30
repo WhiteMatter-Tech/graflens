@@ -66,6 +66,22 @@ import WebKit
                 panel: document ?? panel.document, from: from, theme: theme, native: native,
                 annotations: annotations, refreshID: refresh, localRefresh: local, sessionRevision: auth)
         }
+        let service = GrafanaAPIClient(connection: ServerConnection(url: base, apiKey: "fixture-token"))
+        var scoped = request(connectionID: service.connectionID, native: false)
+        scoped.variables = ["site": ["example"]]
+        let model = PanelPresentationModel()
+        model.load(scoped, client: service)
+        try await wait("initial organization") { model.webURL != nil }
+        try check(model.webURL?.query?.contains("orgId=7") == true && model.webURL?.query?.contains("var-site") == false,
+                  "First visit uses the token organization and waits for browser verification before sending selections")
+        scoped.organizationID = 7
+        model.load(scoped, client: service)
+        try await wait("verified organization") { model.webURL?.query?.contains("var-site=example") == true }
+        scoped.organizationID = 9
+        model.load(scoped, client: service)
+        try await wait("conflicting organizations") { model.error != nil }
+        try check(model.webURL == nil && model.error == GrafanaAPIError.organizationMismatch.localizedDescription,
+                  "A conflicting browser organization receives no embed URL")
         var cache: PanelSessionCache? = PanelSessionCache()
         weak var releasedModel: PanelPresentationModel?
         do {
@@ -76,11 +92,18 @@ import WebKit
             await appearance.value
             appearance.cancel()
             for _ in 0..<20 { cache!.model(for: panel.id).load(first, client: client) }
+            let initialID = model.requestID
             try await wait("native load") { model.result != nil }
+            var confirmed = first
+            confirmed.organizationID = 7
+            model.load(confirmed, client: client)
+            try check(model.requestID == initialID, "Browser organization confirmation preserves completed native work")
             try check(try await counts()["queries"] == 1, "Reappearances coalesce in-flight native requests, even after the view task is cancelled")
             let loadedAt = model.result!.loadedAt
-            for _ in 0..<20 { cache!.model(for: panel.id).load(first, client: client) }
+            for _ in 0..<20 { cache!.model(for: panel.id).load(confirmed, client: client) }
             try check(model.result?.loadedAt == loadedAt, "A completed native result survives repeated appearances")
+            model.load(request(auth: 1), client: client)
+            try check(model.result?.loadedAt == loadedAt, "A browser session revision preserves the native reading")
             try check(cache!.model(for: panel.id) === model, "Recreated cards receive the same session")
             model.forceGrafana = true; model.localRefresh = 3
             try check(cache!.model(for: panel.id).forceGrafana && cache!.model(for: panel.id).localRefresh == 3,
@@ -99,6 +122,31 @@ import WebKit
             model.load(request(native: false), client: client)
             try await wait("renderer switch") { model.webURL != nil }
             try check(model.result == nil, "Switching to Grafana invalidates the native result")
+            let pageID = model.requestID
+            var page = request(native: false)
+            page.organizationID = 7
+            model.load(page, client: client)
+            try check(model.requestID != pageID, "Browser organization confirmation revalidates the live page")
+            let verifiedPageID = model.requestID
+            page.sessionRevision += 1
+            model.load(page, client: client)
+            try check(model.requestID != verifiedPageID, "A fresh login still retries the page")
+            var restricted = request(document: ["id": .integer(4), "type": .string("unknown")])
+            restricted.nativeOnly = true
+            model.load(restricted, client: client)
+            try await wait("native-only refusal") { model.error != nil }
+            try check(model.webURL == nil && model.result == nil && model.webState.webView == nil,
+                "An unsupported panel never creates a page or a fake result in native-only mode")
+            restricted = request(document: ["id": .integer(4), "type": .string("stat")])
+            restricted.nativeOnly = true
+            model.load(restricted, client: client)
+            try await wait("native-only failure") { model.error != nil }
+            try check(model.webURL == nil && model.result == nil && model.configuration != nil,
+                "A failed native query remains an explicit error in native-only mode")
+            restricted.nativeOnly = false
+            model.load(restricted, client: client)
+            try await wait("restore automatic rendering") { model.webURL != nil }
+            try check(model.error == nil, "Disabling native-only mode restores the normal fallback")
             model.load(request(from: "now-30d"), client: client)
             try await Task.sleep(for: .milliseconds(100))
             model.load(request(from: "now-5m"), client: client)
@@ -106,6 +154,17 @@ import WebKit
             try await Task.sleep(for: .milliseconds(400))
             try check(abs(model.result!.to.timeIntervalSince(model.result!.from) - 300) < 1,
                 "A superseded slow request cannot overwrite the selected range")
+            let before = model.result!.loadedAt
+            let startingCount = model.loadCount
+            model.load(request(from: "now-5m", refresh: 2), client: client)
+            try check(model.result?.loadedAt == before, "A refresh keeps the last chart until new data arrives")
+            model.load(request(from: "now-5m", refresh: 3), client: client)
+            try check(model.loadCount == startingCount + 1, "A timer tick cannot starve a slow query")
+            try await wait("new data") { model.result?.loadedAt != before && model.result != nil }
+            model.load(request(from: "now-5m", refresh: 3), client: client)
+            try check(model.loadCount == startingCount + 1, "The coalesced generation stays current")
+            model.load(request(from: "now-5m", refresh: 4), client: nil)
+            try check(model.result == nil && model.error != nil, "A failed refresh cannot keep showing a live value")
             cache!.retainPanels([panel.id])
             try check(cache!.model(for: panel.id) === model, "Dashboard refresh retains surviving panel sessions")
         }
@@ -144,7 +203,8 @@ import WebKit
             try check(marker == 42 && input == "kept", "Interactive page state survives detachment")
 
             unmount()
-            state.invalidate()
+            webCache!.discardBrowserSessions()
+            try check(state.webView == nil && state.loadedAt == nil, "Native-only mode clears cached, detached pages")
             let nextID = UUID()
             mount(state, auth: auth, url: url, id: nextID)
             try await wait("second page starts") { state.webView?.isLoading == true }
@@ -165,7 +225,258 @@ import WebKit
         webCache = nil
         try await wait("web view released") { releasedWebView == nil }
         try check(releasedWebView == nil, "Disposed dashboard pages are released")
+        var refresh = request(native: false)
+        let refreshed = PanelPresentationModel()
+        refreshed.load(refresh, client: client)
+        let originalRequestID = refreshed.requestID
+        refresh.refreshID += 1
+        refreshed.load(refresh, client: client)
+        try check(refreshed.requestID == originalRequestID, "Automatic refresh coalesces an in-flight browser request")
+        try await wait("browser refresh URL") { refreshed.webURL != nil }
+        mount(refreshed.webState, auth: auth, url: refreshed.webURL!, id: refreshed.requestID)
+        try await wait("browser refresh fixture") { refreshed.webState.loadedAt != nil }
+        let renderedPage = refreshed.webState.webView
+        let loadedAt = refreshed.webState.loadedAt
+        refresh.refreshID += 1
+        refreshed.load(refresh, client: client)
+        try check(refreshed.requestID == originalRequestID && refreshed.webState.webView === renderedPage &&
+                  refreshed.webState.loadedAt == loadedAt, "Automatic refresh keeps the rendered WebView and its state")
+        refresh.manualRefreshID += 1
+        refreshed.load(refresh, client: client)
+        try check(refreshed.requestID != originalRequestID && refreshed.webState.loadedAt == nil,
+                  "Explicit refresh invalidates the rendered page")
+        unmount()
+        refreshed.webState.invalidate()
+
+        try await webPoolChecks(auth: auth)
+        try await coldStartTimeoutChecks(auth: auth)
+        try await betaRenderChecks(auth: auth)
         try await renderingChecks(auth: auth)
+        try await webSessionChecks()
+    }
+
+    private func coldStartTimeoutChecks(auth: WebAuthManager) async throws {
+        let cache = PanelSessionCache(coldStartTimeout: 0.5)
+        let controller = UIViewController()
+        window?.rootViewController = controller
+        let slow = cache.model(for: 1).webState
+        let next = cache.model(for: 2).webState
+        let hosts = [(slow, "/render-cold-stall"), (next, "/cache-page")].map { state, path in
+            let host = PanelWebContainer(state: state, auth: auth)
+            host.frame = CGRect(x: 0, y: 0, width: 320, height: 250)
+            controller.view.addSubview(host)
+            host.layoutIfNeeded()
+            state.load(URL(string: base + path)!, requestID: UUID())
+            return host
+        }
+        try await wait("cold page starts alone") { slow.webView != nil }
+        try check(next.webView == nil, "A waiting page stays unallocated during cold start")
+        try await wait("cold timeout releases queue") { next.loadedAt != nil }
+        try check(slow.recoveryCount == 1 && cache.debugStats.peakActiveNavigations <= 2,
+                  "A slow cold page retries once without exceeding the navigation limit")
+        cache.dispose()
+        hosts.forEach { $0.detach() }
+        unmount()
+    }
+
+    private func betaRenderChecks(auth: WebAuthManager) async throws {
+        for path in ["spinner", "failure-once", "failure", "warning"] {
+            let state = PanelWebState(renderTimeout: 3)
+            mount(state, auth: auth, url: URL(string: base + "/render-" + path)!, id: UUID())
+            if path == "spinner" {
+                try await wait("spinner response") { state.webView?.url != nil && state.webView?.isLoading == false }
+                try check(state.isLoading && state.loadedAt == nil, "The startup spinner does not count as a drawn panel")
+            }
+            try await wait("beta render fixture " + path) { !state.isLoading }
+            if path == "failure" {
+                try check(state.loadedAt == nil && state.error != nil && state.recoveryCount == 1,
+                          "A startup failure becomes an error after one retry")
+            } else {
+                try check(state.loadedAt != nil && state.error == nil, "The panel draws after " + path)
+                if path == "failure-once" {
+                    try check(state.recoveryCount == 1, "A transient startup failure permits one recovery")
+                }
+            }
+            unmount()
+            state.invalidate()
+        }
+    }
+
+    private func webPoolChecks(auth: WebAuthManager) async throws {
+        let cache = PanelSessionCache()
+        let controller = UIViewController()
+        window?.rootViewController = controller
+        cache.setVisiblePanels([])
+        let ids = Array(1...7)
+        let baseline = try await counts()["pages"] ?? 0
+        let states = ids.map { cache.model(for: $0).webState }
+        let hosts = states.map { state in
+            let host = PanelWebContainer(state: state, auth: auth)
+            host.frame = CGRect(x: 0, y: 0, width: 320, height: 250)
+            controller.view.addSubview(host)
+            host.layoutIfNeeded()
+            state.load(URL(string: base + "/cache-page?pool=\(UUID())")!, requestID: UUID())
+            return host
+        }
+
+        cache.setVisiblePanels([1, 2, 3, 4])
+        try await wait("one cold navigation") { states[0].webView?.isLoading == true }
+        try check(states[1...3].allSatisfy { $0.webView == nil }, "Cold start admits just one visible WebView")
+        try check(states[4...].allSatisfy { $0.webView == nil }, "Mounted panels outside the viewport allocate no WebViews")
+        cache.setVisiblePanels([1, 2, 4])
+        try await wait("two warm navigations") {
+            states[1].webView?.isLoading == true && states[3].webView?.isLoading == true
+        }
+        try await wait("visible pages finish") { [0, 1, 3].allSatisfy { states[$0].loadedAt != nil } }
+        try check(try await counts()["pages"] == baseline + 3 && states[2].loadedAt == nil,
+                  "Leaving the viewport skips a queued panel and frees the queue for the next visible panel")
+
+        for id in 3...7 {
+            cache.setVisiblePanels([id])
+            try await wait("visit panel \(id)") { states[id - 1].loadedAt != nil }
+        }
+        try check(states.filter { $0.webView != nil }.count == 5,
+                  "The pool retains four inactive pages alongside the visible panel")
+        try check(states[0].webView == nil && states[1].webView == nil,
+                  "The two least recently visible WebViews are evicted even with mounted hosts")
+        weak let nearby = states[5].webView
+        let nearbyLoad = states[5].loadedAt
+        cache.setVisiblePanels([6])
+        try await Task.sleep(for: .milliseconds(150))
+        try check(states[5].webView === nearby && states[5].loadedAt == nearbyLoad,
+                  "Returning to a retained viewport preserves its page and load time")
+        try check(try await counts()["pages"] == baseline + 7, "Returning to a retained page makes no request")
+        cache.setVisiblePanels([1])
+        try await wait("evicted panel remounts") { states[0].loadedAt != nil }
+        try check(try await counts()["pages"] == baseline + 8, "An evicted panel reloads once when it next becomes visible")
+
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        try await wait("memory warning evicts inactive pages") { states.dropFirst().allSatisfy { $0.webView == nil } }
+        try check(states[0].loadedAt != nil, "A memory warning preserves the visible page")
+        #if DEBUG
+        try check(cache.debugStats.peakActiveNavigations == 2, "The observed peak stays within the navigation limit")
+        try check(cache.debugStats.webViews == 1 && cache.debugStats.inactiveWebViews == 0,
+                  "Debug gauges reflect memory-warning eviction")
+        #endif
+
+        cache.setVisiblePanels([2, 3])
+        try await wait("two returning pages are in flight") {
+            states[1].webView?.isLoading == true && states[2].webView?.isLoading == true
+        }
+        cache.setVisiblePanels([4, 5])
+        try await wait("visible pages take priority") { states[3].loadedAt != nil && states[4].loadedAt != nil }
+        try check(states[1].webView == nil && states[2].webView == nil,
+                  "Slow hidden navigations release both slots for newly visible pages")
+        cache.setVisiblePanels([2])
+        try await wait("preempted page can return") { states[1].loadedAt != nil }
+        try check(states[1].recoveryCount == 0, "Preemption does not consume blank-page recovery")
+
+        cache.dispose()
+        try check(states.allSatisfy { $0.webView == nil } && cache.existingModel(for: 1) == nil,
+                  "Dashboard disposal releases all pages and removes all panel models")
+        hosts.forEach { $0.detach() }
+        unmount()
+    }
+
+    private func sessionPage(_ path: String, auth: WebAuthManager) async throws -> WKWebView {
+        let view = WKWebView(frame: .zero, configuration: auth.makeWebViewConfiguration())
+        let controller = UIViewController()
+        controller.view = view
+        window?.rootViewController = controller
+        let url = URL(string: base + "/grafana/session/" + path)!
+        view.load(URLRequest(url: url))
+        try await wait("session fixture navigation") { view.url == url && !view.isLoading }
+        return view
+    }
+
+    private func webSessionChecks() async throws {
+        let auth = WebAuthManager()
+        let first = UUID(), second = UUID()
+        let origin = URL(string: base + "/grafana")!
+        auth.selectConnection(ServerConnection(id: first, url: origin.absoluteString))
+        for path in ["auth-403", "auth-redirect", "auth-form", "auth-401", "auth-external"] {
+            let state = PanelWebState()
+            mount(state, auth: auth, url: origin.appendingPathComponent(path), id: UUID())
+            try await wait("classify \(path)") { !state.isLoading }
+            try check(state.loadedAt == nil, "\(path) is never treated as a rendered panel")
+            if path == "auth-403" {
+                try check(!state.needsSignIn && !auth.needsSignIn && state.error?.contains("403") == true,
+                          "A permission failure is distinct from a missing session")
+            } else {
+                try check(state.needsSignIn && auth.needsSignIn, "\(path) requests one shared sign-in action")
+            }
+            if path == "auth-external" {
+                try check(state.webView?.url?.host != "localhost", "The identity provider cannot replace the panel document")
+            }
+            unmount()
+            state.invalidate()
+        }
+
+        var page = try await sessionPage("first", auth: auth)
+        try check(await auth.verifySession(in: page, origin: origin), "Current-user JSON verifies the browser session")
+        try check(auth.isAuthenticated && !auth.needsSignIn && auth.organizationID == 7,
+                  "A verified session clears the sign-in request and uses the browser organization")
+        let revision = auth.sessionRevision
+        let verifiedAgain = await auth.verifySession(in: page, origin: origin)
+        try check(verifiedAgain && auth.sessionRevision == revision, "Repeat verification cannot start a reload loop")
+
+        let mismatch = PanelWebState()
+        mount(mismatch, auth: auth, url: URL(string: base + "/grafana/d-solo/needs-session?orgId=9")!, id: UUID())
+        try await wait("organization mismatch") { !mismatch.isLoading }
+        try check(mismatch.loadedAt == nil && mismatch.error == GrafanaAPIError.organizationMismatch.localizedDescription,
+                  "A page in a different organization cannot be marked ready")
+        unmount()
+        mismatch.invalidate()
+
+        auth.selectConnection(ServerConnection(id: second, url: origin.absoluteString))
+        page = try await sessionPage("check", auth: auth)
+        let inherited = await auth.verifySession(in: page, origin: origin)
+        try check(!inherited && !auth.isAuthenticated, "A new connection cannot reuse the first user's cookies")
+        page = try await sessionPage("second", auth: auth)
+        let nextVerified = await auth.verifySession(in: page, origin: origin)
+        try check(nextVerified && auth.organizationID == 9, "Second connection verifies independently")
+        auth.requireSignIn(for: first)
+        try check(!auth.needsSignIn && auth.isAuthenticated && auth.organizationID == 9,
+                  "A late login redirect from a previous connection cannot invalidate this session")
+        auth.clearSession()
+        try await wait("scoped cookie removal") { !auth.isClearing }
+        page = try await sessionPage("check", auth: auth)
+        let signedOut = await auth.verifySession(in: page, origin: origin)
+        try check(!signedOut && !auth.isAuthenticated, "Sign-out removes the selected connection's cookie")
+
+        auth.selectConnection(ServerConnection(id: first, url: origin.absoluteString))
+        page = try await sessionPage("check", auth: auth)
+        let restored = await auth.verifySession(in: page, origin: origin)
+        try check(restored && auth.organizationID == 7, "Signing out elsewhere preserves the first session")
+        page = try await sessionPage("expired", auth: auth)
+        let expired = await auth.verifySession(in: page, origin: origin)
+        try check(!expired && !auth.isAuthenticated && auth.organizationID == nil,
+                  "An expired cookie also invalidates the previously verified organization")
+        let beforeLogin = auth.sessionRevision
+        let blocked = PanelWebState()
+        let protectedURL = origin.appendingPathComponent("d-solo/needs-session")
+        mount(blocked, auth: auth, url: protectedURL, id: UUID())
+        try await wait("expired panel login prompt") { blocked.needsSignIn }
+        try check(auth.sessionRevision == beforeLogin, "Repeated sign-in requirements cannot cause a refresh loop")
+        unmount()
+        page = try await sessionPage("first", auth: auth)
+        try check(await auth.confirmLogin(in: page, origin: origin), "Confirmed re-login verifies the same organization")
+        try check(auth.sessionRevision == beforeLogin + 1 && !auth.needsSignIn, "Confirmed login triggers one retry")
+        blocked.invalidate()
+        mount(blocked, auth: auth, url: protectedURL, id: UUID())
+        try await wait("recovered web panel") { !blocked.isLoading }
+        try check(blocked.loadedAt != nil && blocked.error == nil && !blocked.needsSignIn,
+                  "An expired panel recovers using the new browser session")
+        unmount()
+        blocked.invalidate()
+        auth.requireSignIn(for: first)
+        page = try await sessionPage("html", auth: auth)
+        let html = await auth.verifySession(in: page, origin: origin)
+        try check(!html && !auth.isAuthenticated, "HTTP 200 sign-in HTML cannot be mistaken for a user")
+        page = try await sessionPage("first", auth: auth)
+        let wrongOrigin = await auth.verifySession(in: page, origin: URL(string: "http://127.0.0.1:18766")!)
+        try check(!wrongOrigin, "A different port is a different origin")
+        unmount()
     }
 
     private func renderingChecks(auth: WebAuthManager) async throws {
@@ -177,6 +488,13 @@ import WebKit
         try check(!delayed.isLoading && delayed.error == nil, "Asynchronous text and code content completes readiness")
         unmount()
         delayed.invalidate()
+
+        let image = PanelWebState(renderTimeout: 2)
+        mount(image, auth: auth, url: URL(string: base + "/render-image")!, id: UUID())
+        try await wait("image-only content appears") { image.loadedAt != nil || image.error != nil }
+        try check(image.loadedAt != nil && image.recoveryCount == 0, "A loaded panel image needs no blank-page retry")
+        unmount()
+        image.invalidate()
 
         let recovered = PanelWebState(renderTimeout: 0.6)
         let recoveryURL = URL(string: base + "/render-recover")!
@@ -238,75 +556,6 @@ import WebKit
         try check(try await counts()["layout"] == 2, "A terminated content process gets one recovery")
         unmount()
         layout.invalidate()
-        try await failurePageChecks(auth: auth)
-        try await pacingChecks(auth: auth)
-    }
-
-    private func failurePageChecks(auth: WebAuthManager) async throws {
-        func open(_ page: String, timeout: TimeInterval = 30) -> PanelWebState {
-            let state = PanelWebState(renderTimeout: timeout, queue: PanelLoadQueue())
-            mount(state, auth: auth, url: URL(string: base + page)!, id: UUID())
-            return state
-        }
-        let spinner = open("/render-spinner")
-        try await wait("spinner page navigation") { spinner.webView?.url != nil && spinner.webView?.isLoading == false }
-        try await Task.sleep(for: .milliseconds(700))
-        try check(spinner.isLoading && spinner.loadedAt == nil, "Grafana's loading placeholder isn't a drawn panel")
-        try await wait("panel after spinner") { spinner.loadedAt != nil }
-        try check(spinner.error == nil, "The panel completes once Grafana replaces its placeholder")
-        spinner.invalidate()
-
-        let once = open("/render-failure-once")
-        try await wait("recovery from a failure page") { once.loadedAt != nil }
-        try check(try await counts()["failure-once"] == 2, "Grafana's 'Failed to load' page is retried automatically")
-        once.invalidate()
-
-        let failing = open("/render-failure")
-        try await wait("persistent failure page") { failing.error != nil }
-        try check(try await counts()["failure"] == 2 && failing.loadedAt == nil, "A persistent failure page becomes an error after one retry")
-        failing.invalidate()
-
-        let warning = open("/render-warning")
-        try await wait("panel with an alert") { warning.loadedAt != nil }
-        try check(try await counts()["warning"] == 1, "An alert beside a drawn panel doesn't reload it")
-        warning.invalidate()
-        unmount()
-    }
-
-    private func pacingChecks(auth: WebAuthManager) async throws {
-        func column(_ states: [PanelWebState], page: String) {
-            let ids = states.map { _ in UUID() }
-            window?.rootViewController = UIHostingController(rootView: ScrollView {
-                VStack { ForEach(states.indices, id: \.self) { index in
-                    GrafanaPanelWebView(url: URL(string: self.base + page + "?\(index)")!, requestID: ids[index],
-                        webAuthManager: auth, state: states[index]).frame(height: 400)
-                } }
-            })
-        }
-        let queue = PanelLoadQueue(limit: 3)
-        let states = (0..<9).map { _ in PanelWebState(queue: queue) }
-        column(states, page: "/render-paced")
-        var peak = 0, peakBeforeFirst = 0, order: [Int] = []
-        try await wait("every paced panel") {
-            peak = max(peak, queue.activeCount)
-            for index in states.indices where states[index].loadedAt != nil && !order.contains(index) { order.append(index) }
-            if order.isEmpty { peakBeforeFirst = max(peakBeforeFirst, queue.activeCount) }
-            return order.count == states.count
-        }
-        try check(peak == 3, "No more than the limit load at once (peak \(peak))")
-        try check(order.first == 0 && peakBeforeFirst == 1, "The first visible panel loads alone, ahead of the rest (order \(order))")
-        try check(order.last! >= 6, "Panels furthest below the fold load last, without scrolling (order \(order))")
-        try check(try await counts()["paced"] == 9 && queue.activeCount == 0, "Each paced panel loads once and returns its slot")
-        states.forEach { $0.invalidate() }
-
-        let stalled = PanelLoadQueue(limit: 1, maximumHold: .milliseconds(500))
-        let stuck = (0..<3).map { _ in PanelWebState(queue: stalled) }
-        column(stuck, page: "/render-stuck")
-        try await wait("stalled panels all start") { stuck.allSatisfy { $0.webView?.url != nil } }
-        try check(stuck.allSatisfy { $0.isLoading }, "A panel that never draws can't block the others")
-        stuck.forEach { $0.invalidate() }
-        try check(stalled.activeCount == 0, "Leaving a dashboard returns every slot")
-        unmount()
     }
 }
 

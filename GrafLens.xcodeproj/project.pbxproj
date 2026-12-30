@@ -13,7 +13,21 @@
         F20000000000000000000031 /* CertificateTrustView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000032 /* CertificateTrustView.swift */; };
         F20000000000000000000011 /* PanelSessionCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000012; };
         F20000000000000000000001 /* NativePanelData.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003; };
+        F50000000000000000000001 /* NativeTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000003; };
+        F60000000000000000000001 /* NativeMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000003; };
+        F70000000000000000000001 /* NativeTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000003; };
+        F80000000000000000000001 /* NativeMatrix.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000003; };
+        F90000000000000000000001 /* NativeSeriesStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000003; };
+        FA0000000000000000000001 /* NativeStatGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000003; };
+        FB0000000000000000000001 /* NativeEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000003; };
         F20000000000000000000002 /* NativePanelData.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003; };
+        F50000000000000000000002 /* NativeTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = F50000000000000000000003; };
+        F60000000000000000000002 /* NativeMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = F60000000000000000000003; };
+        F70000000000000000000002 /* NativeTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000003; };
+        F80000000000000000000002 /* NativeMatrix.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000003; };
+        F90000000000000000000002 /* NativeSeriesStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = F90000000000000000000003; };
+        FA0000000000000000000002 /* NativeStatGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA0000000000000000000003; };
+        FB0000000000000000000002 /* NativeEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB0000000000000000000003; };
 		123615E639D9B7B045095EA4 /* NativeStatPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8C2E0336E54BCDD07087222 /* NativeStatPanel.swift */; };
 		13E4BFD4C419F04676ECD5D4 /* FolderManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8B16DE6879101D21AF83F4 /* FolderManagementView.swift */; };
 		1BE09CE4E80C79E9BEB25045 /* CreateAnnotationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14975CC65260F7E2ADD8DF3 /* CreateAnnotationView.swift */; };
@@ -97,6 +111,13 @@
         F20000000000000000000032 /* CertificateTrustView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CertificateTrustView.swift; sourceTree = "<group>"; };
         F20000000000000000000012 /* PanelSessionCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelSessionCache.swift; sourceTree = "<group>"; };
         F20000000000000000000003 /* NativePanelData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePanelData.swift; sourceTree = "<group>"; };
+        F50000000000000000000003 /* NativeTimeline.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTimeline.swift; sourceTree = "<group>"; };
+        F60000000000000000000003 /* NativeMarkdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMarkdown.swift; sourceTree = "<group>"; };
+        F70000000000000000000003 /* NativeTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTable.swift; sourceTree = "<group>"; };
+        F80000000000000000000003 /* NativeMatrix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMatrix.swift; sourceTree = "<group>"; };
+        F90000000000000000000003 /* NativeSeriesStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeSeriesStyle.swift; sourceTree = "<group>"; };
+        FA0000000000000000000003 /* NativeStatGroup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeStatGroup.swift; sourceTree = "<group>"; };
+        FB0000000000000000000003 /* NativeEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeEvents.swift; sourceTree = "<group>"; };
 		0B97FA5A53F6AA5B2764F02B /* PlaylistsView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PlaylistsView.swift; sourceTree = "<group>"; };
 		0E44E10D95F7DEB504689C53 /* AlertsViewModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AlertsViewModel.swift; sourceTree = "<group>"; };
 		1F10F6974089CABF30048148 /* DashboardEditView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DashboardEditView.swift; sourceTree = "<group>"; };
@@ -221,6 +242,13 @@
 				AB000002 /* GrafanaModels.swift */,
 				AC100002 /* DashboardLayout.swift */,
                 F20000000000000000000003 /* NativePanelData.swift */,
+                F50000000000000000000003 /* NativeTimeline.swift */,
+                F60000000000000000000003 /* NativeMarkdown.swift */,
+                F70000000000000000000003 /* NativeTable.swift */,
+                F80000000000000000000003 /* NativeMatrix.swift */,
+                F90000000000000000000003 /* NativeSeriesStyle.swift */,
+                FA0000000000000000000003 /* NativeStatGroup.swift */,
+                FB0000000000000000000003 /* NativeEvents.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -411,6 +439,13 @@
 				9CAA85A9FDDB39A7FCF91248 /* GrafLensWidget.swift in Sources */,
 				7759C5D6B874AEB85C43A1B4 /* GrafanaModels.swift in Sources */,
                 F20000000000000000000002 /* NativePanelData.swift in Sources */,
+                F50000000000000000000002 /* NativeTimeline.swift in Sources */,
+                F60000000000000000000002 /* NativeMarkdown.swift in Sources */,
+                F70000000000000000000002 /* NativeTable.swift in Sources */,
+                F80000000000000000000002 /* NativeMatrix.swift in Sources */,
+                F90000000000000000000002 /* NativeSeriesStyle.swift in Sources */,
+                FA0000000000000000000002 /* NativeStatGroup.swift in Sources */,
+                FB0000000000000000000002 /* NativeEvents.swift in Sources */,
                 F20000000000000000000023 /* ServerTrust.swift in Sources */,
 				25970FBA986FD51B01713E48 /* GrafanaAPIClient.swift in Sources */,
 				EC999001 /* KeychainManager.swift in Sources */,
@@ -425,6 +460,13 @@
 				AA000001 /* GrafLensApp.swift in Sources */,
 				AA000002 /* GrafanaModels.swift in Sources */,
                 F20000000000000000000001 /* NativePanelData.swift in Sources */,
+                F50000000000000000000001 /* NativeTimeline.swift in Sources */,
+                F60000000000000000000001 /* NativeMarkdown.swift in Sources */,
+                F70000000000000000000001 /* NativeTable.swift in Sources */,
+                F80000000000000000000001 /* NativeMatrix.swift in Sources */,
+                F90000000000000000000001 /* NativeSeriesStyle.swift in Sources */,
+                FA0000000000000000000001 /* NativeStatGroup.swift in Sources */,
+                FB0000000000000000000001 /* NativeEvents.swift in Sources */,
                 F20000000000000000000011 /* PanelSessionCache.swift in Sources */,
                 F20000000000000000000021 /* ServerTrust.swift in Sources */,
                 F20000000000000000000031 /* CertificateTrustView.swift in Sources */,
