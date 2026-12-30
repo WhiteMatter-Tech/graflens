@@ -2,11 +2,11 @@
   <img src=".github/logo.png" alt="GrafLens" width="150" height="150">
 </p>
 
-<h1 align="center">GrafLens 2.0</h1>
+<h1 align="center">GrafLens 2.1</h1>
 
 <p align="center">
   A native iOS, iPadOS, and macOS app for viewing Grafana dashboards.<br>
-  Connect to any Grafana instance, browse your dashboards by folder, and view panels with full OIDC/OAuth support.
+  Browse Grafana dashboards by folder, view panels natively, and sign in with OIDC/OAuth for embedded panels.
 </p>
 
 ## Try the Beta
@@ -17,11 +17,12 @@ Test the latest GrafLens builds via TestFlight:
 
 ## Features
 
-- **Multi-server support** - Connect to any Grafana instance with a service account token
-- **Subpaths and organizations** - Works with Grafana served under a path such as `/grafana`, and with tokens from any organization
-- **Self-signed certificates** - Review an untrusted certificate and accept it by SHA-256 fingerprint, for that connection only
+- **Multi-server support** - Connect to Grafana using a service account token or anonymous access
+- **Subpaths and organizations** - Paste a dashboard URL or a server address such as `https://example.org/grafana`. GrafLens discovers the base path and resolves the service account's organization.
+- **Self-signed certificates** - Review the certificate and verify its SHA-256 fingerprint before accepting it for a connection.
 - **Dashboard browser** - Browse all dashboards organized by folder with search
-- **Native charts** - Interactive time-series, stat, and gauge rendering for supported Prometheus panels, with Grafana fallback
+- **Native panels** - Time series, stats, gauges, timelines, tables, bar charts, Markdown and logs for supported configurations
+- **Native panels only** - Prevent embedded browser views on dashboards and in expanded panels
 - **Adaptive dashboards** - Refined chart cards, compact metric tiles, and layouts for iPhone, iPad, and Mac
 - **iPhone Duo layouts** - Adaptive tabs/sidebar preserve navigation across size changes; book-pose panel rows leave room for the hinge
 - **Reliable refresh** - Time-range and appearance updates, manual refresh, and optional foreground auto-refresh
@@ -37,13 +38,13 @@ Test the latest GrafLens builds via TestFlight:
 - **Connection persistence** - Saved connections for quick reconnect
 - **Universal app** - Runs on iPhone, iPad, and Mac (Catalyst)
 
-See [the 2.0 release notes](V2_RELEASE_NOTES.md) for supported native configurations, upgrade notes, and validation.
+See [the 2.1 release notes](V2_RELEASE_NOTES.md) for supported native configurations, upgrade notes, and validation.
 
 ## Requirements
 
 - iOS 17.0+ / iPadOS 17.0+ / macOS 14.0+ (Catalyst)
 - Xcode 27.1+ (iOS 27.1 SDK for Duo reserved-region support)
-- A Grafana instance with a Service Account token
+- A Grafana instance with a service account token or anonymous access. Use HTTPS whenever possible. An explicit HTTP address is supported, but HTTP sends credentials and readings without encryption.
 
 ## Getting Started
 
@@ -52,7 +53,7 @@ See [the 2.0 release notes](V2_RELEASE_NOTES.md) for supported native configurat
    git clone https://github.com/whitematter-tech/graflens.git
    ```
 2. Open `GrafLens.xcodeproj` in Xcode
-3. Select your development team under Signing & Capabilities
+3. Select your development team under Signing & Capabilities and configure the shared groups described below
 4. Build and run
 
 ### Creating a Service Account Token
@@ -62,14 +63,21 @@ See [the 2.0 release notes](V2_RELEASE_NOTES.md) for supported native configurat
 3. Create a new Service Account with **Viewer** role
 4. Generate a token and use it in the app
 
-### OIDC/OAuth Panel Viewing
+### Viewing dashboards without WebViews
 
-If your Grafana uses OIDC authentication (e.g., Authentik, Okta), panels require a browser session:
+GrafLens checks each panel's settings and data before drawing it natively.
+By default, panels it cannot reproduce use Grafana's embedded view.
+To prevent that fallback, turn on **Settings → Panel Rendering → Native panels only**.
+Unsupported panels show an explanation. You can refresh the panel or choose
+**Open in browser** from its menu. See [supported configurations and tests](NATIVE_PANELS.md).
 
-1. Connect with your API token (this handles dashboard listing)
-2. Open a dashboard and tap **"Sign in to view panels"**
-3. Authenticate via your OIDC provider in the web view
-4. All panels will now render with your session
+### Browser sign-in
+
+When an embedded panel needs a session, tap **Sign in** and use a Grafana
+account with access to the same organization as the service account.
+You can also open **Dashboard actions → Sign in to Grafana**. Each saved
+connection has a separate browser session. The app verifies the login with
+Grafana before retrying blocked panels. Native panels use the API connection.
 
 ## Project Structure
 
@@ -86,9 +94,10 @@ GrafLens/
 ├── Services/
 │   ├── GrafanaAPIClient.swift     # Async/await Grafana REST API client
 │   ├── ConnectionManager.swift    # Server connection state & persistence
-│   ├── KeychainManager.swift      # API token storage in Keychain
 │   ├── ServerTrust.swift          # Per-connection certificate acceptance
-│   ├── WebAuthManager.swift       # Shared WKWebView session for OIDC
+│   ├── KeychainManager.swift      # API token storage in Keychain
+│   ├── WebAuthManager.swift       # Per-connection browser sign-in
+│   ├── PanelSessionCache.swift    # Native results and bounded browser fallback
 │   ├── StoreManager.swift         # StoreKit 2 tip jar
 │   ├── AppearanceManager.swift    # Light/dark/system theme
 │   ├── FavoritesManager.swift     # Pinned dashboards
@@ -102,14 +111,14 @@ GrafLens/
 │   └── AlertsViewModel.swift
 └── Views/
     ├── RootView.swift
+    ├── CertificateTrustView.swift # Review and accept a server certificate
     ├── ConnectView.swift          # Server connection screen
-    ├── CertificateTrustView.swift # Review an untrusted certificate
     ├── ServerSwitcherView.swift   # Switch between saved servers
     ├── MainTabView.swift          # Tab bar navigation
     ├── DashboardListView.swift    # Dashboard list grouped by folder
     ├── DashboardDetailView.swift  # Dashboard with panel cards
     ├── DashboardEditView.swift    # Edit dashboard metadata
-    ├── PanelCardView.swift        # Panel rendering via WKWebView
+    ├── PanelCardView.swift        # Native rendering and optional Grafana fallback
     ├── NativeCharts/              # Native SwiftUI Charts panels
     │   ├── NativeStatPanel.swift
     │   ├── NativeGaugePanel.swift
@@ -132,11 +141,19 @@ GrafLensWidget/
 └── Info.plist
 ```
 
-> The widget shares data with the main app via the `group.tech.whitematter.graflens` App Group. After cloning, you'll need to enable the App Groups capability for both targets under Signing & Capabilities and select your own development team.
+### Signing and widget setup
+
+Configure both targets with the same App Group (`group.tech.whitematter.graflens`)
+for panel metadata and snapshots and the same Keychain Sharing group
+(`$(AppIdentifierPrefix)tech.whitematter.graflens.shared`) for device-only API tokens.
+Use identifiers registered to your team. If you change the App Group, also update
+`SharedDataManager.appGroupID`. The [widget guide](NATIVE_PANELS.md#widgets)
+describes the standard panel widget and two optional widgets for custom builds.
 
 ## Tests
 
-`Tests/run-regressions.sh`, `Tests/run-auth-error-tests.sh`, and `Tests/run-server-setup-tests.sh` run on the Mac against localhost fixtures. The [2.0 release notes](V2_RELEASE_NOTES.md#validation) cover the simulator suites.
+See the [verification guide](NATIVE_PANELS.md#verification) for the standalone
+Swift tests, localhost server setup suite and iOS simulator checks.
 
 ## Contributing
 
