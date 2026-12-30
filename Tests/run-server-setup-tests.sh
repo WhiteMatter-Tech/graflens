@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 cd "$(dirname "$0")/.."
 TEST_DIR=$(mktemp -d)
 FIXTURE_PID=""
@@ -16,7 +17,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=graflens-fixture" 
 FINGERPRINT=$(openssl x509 -in "$TEST_DIR/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)
 python3 Tests/server_setup_fixture.py "$TEST_DIR/cert.pem" "$TEST_DIR/key.pem" > "$TEST_DIR/fixture.log" 2>&1 &
 FIXTURE_PID=$!
-swiftc GrafLens/Models/GrafanaModels.swift GrafLens/Models/NativePanelData.swift \
+swiftc GrafLens/Models/GrafanaModels.swift GrafLens/Models/Native*.swift \
     GrafLens/Services/ServerTrust.swift GrafLens/Services/GrafanaAPIClient.swift \
     Tests/ServerSetupIntegrationTests.swift -o "$TEST_DIR/server-setup"
 kill -0 "$FIXTURE_PID" || { cat "$TEST_DIR/fixture.log"; exit 1; }

@@ -12,7 +12,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith('/if/flow/login/'):
+        if self.path == '/api/org':
+            self.reply(200, '{"id":7,"name":"Example"}')
+        elif self.path == '/unexpected':
+            self.reply(200, '{"database":"ok","version":"unexpected"}')
+        elif self.headers.get('Authorization') == 'Bearer fixture-other-origin':
+            self.send_response(302)
+            self.send_header('Location', 'http://localhost:18768/unexpected')
+            self.end_headers()
+        elif self.path.startswith('/if/flow/login/'):
             self.reply(200, '<html>private-login-content</html>', 'text/html')
         elif self.headers.get('Authorization') == 'Bearer fixture-redirect':
             self.send_response(302)
@@ -26,6 +34,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.headers.get('Authorization') == 'Bearer fixture-replay' and self.path != '/unexpected':
+            self.send_response(307)
+            self.send_header('Location', '/unexpected')
+            self.end_headers()
+            return
         self.reply(403, '<html>Proxy access denied</html>', 'text/html')
 
     def do_DELETE(self):

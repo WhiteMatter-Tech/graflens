@@ -23,6 +23,27 @@ import Foundation
             _ = try await client("html").unstarDashboard(id: 1)
             fatalError("Expected HTML detection on DELETE")
         } catch GrafanaAPIError.webPageReturned { }
-        print("Passed 5 HTTP integration checks: valid JSON, rejected authentication, followed login redirect, POST denial, and DELETE HTML response.")
+        do {
+            _ = try await client("other-origin").checkHealth()
+            fatalError("Followed a cross-origin redirect")
+        } catch GrafanaAPIError.serverError(302) { }
+        do {
+            _ = try await client("replay").starDashboard(id: 1)
+            fatalError("Replayed a mutation through a redirect")
+        } catch GrafanaAPIError.serverError(307) { }
+        let scoped = client("organization")
+        let organization = try await scoped.panelOrganizationID(browser: nil)
+        precondition(organization == 7)
+        do {
+            _ = try await scoped.panelOrganizationID(browser: 9)
+            fatalError("Accepted a different browser organization")
+        } catch GrafanaAPIError.organizationMismatch { }
+        let session = GrafanaAPIClient.makeSession(timeout: 5, policy: ServerTrustPolicy(
+            connection: ServerConnection(url: "http://127.0.0.1:18768")))
+        defer { session.invalidateAndCancel() }
+        let config = session.configuration
+        precondition(config.urlCache == nil && config.httpCookieStorage == nil &&
+                     !config.httpShouldSetCookies && config.urlCredentialStorage == nil)
+        print("Passed authentication, API isolation, redirect and organization checks.")
     }
 }

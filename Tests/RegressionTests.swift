@@ -94,7 +94,8 @@ struct RegressionTests {
         check(GrafanaAPIClient.relativeSeconds("now-30d") == 2592000, "Wrong 30d range")
         check(GrafanaAPIClient.relativeSeconds("now-inf") == nil, "Invalid range must be rejected")
         check(GrafanaAPIClient.relativeSeconds("now-1e308d") == nil, "Overflowing time ranges must be rejected")
-        check(MetricFormat.string(1, decimals: 2) == "1.00", "Explicit decimal precision must be preserved")
+        let separator = Locale.current.decimalSeparator ?? "."
+        check(MetricFormat.string(1, decimals: 2) == "1\(separator)00", "Explicit decimal precision must be preserved")
         try authenticationResponses()
         try serverConnections()
         print("Passed \(checks) GrafLens regression checks.")
@@ -128,6 +129,13 @@ struct RegressionTests {
         check(!signedIn("https://host.example/grafana/login/generic_oauth", base: "https://host.example/grafana"), "A subpath login page is not a completed sign-in")
         check(!signedIn("https://idp.example/flow", base: "https://host.example/grafana"), "A provider page outside the subpath is not a completed sign-in")
         check(ServerCertificate.display("ab12ff") == "AB:12:FF", "Fingerprints should match the format other tools show")
+        let http = URL(string: "http://host.example:3000/grafana")!
+        let provider = URL(string: "https://idp.example/authorize")!
+        check(ServerConnection.allowsLogin(http.appendingPathComponent("login"), from: http), "Allow explicit HTTP sign-in")
+        check(ServerConnection.allowsLogin(provider, from: http), "Allow an external HTTPS sign-in provider")
+        check(!ServerConnection.allowsLogin(http, from: provider), "Reject redirects from HTTPS to HTTP")
+        check(!ServerConnection.allowsLogin(URL(string: "http://idp.example/login")!, from: http), "Reject external HTTP sign-in")
+        check(!ServerConnection.allowsLogin(URL(string: "https://user@idp.example/login")!, from: http), "Reject URL credentials")
     }
     static func authenticationResponses() throws {
         func result(_ status: Int, _ body: String, mime: String? = "application/json",

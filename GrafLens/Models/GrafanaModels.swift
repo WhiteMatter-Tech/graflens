@@ -753,7 +753,7 @@ struct ServerConnection: Codable, Identifiable, Hashable {
     let id: UUID
     var name: String
     var url: String
-    var apiKey: String
+    var apiKey: String = ""
     var useServiceAccount: Bool
     /// Percent-encoded path Grafana is served from ("" at the host root), set once
     /// a health check has confirmed it. Nil until the first successful connection.
@@ -769,12 +769,28 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         self.useServiceAccount = useServiceAccount
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, url, apiKey, useServiceAccount, basePath, certificateFingerprint, credentialStorageVersion
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(url, forKey: .url)
+        // Older versions require this field to decode the connection list.
+        try c.encode("", forKey: .apiKey)
+        try c.encode(useServiceAccount, forKey: .useServiceAccount)
+        try c.encodeIfPresent(basePath, forKey: .basePath)
+        try c.encodeIfPresent(certificateFingerprint, forKey: .certificateFingerprint)
+        try c.encode(1, forKey: .credentialStorageVersion)
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         url = try c.decode(String.self, forKey: .url)
-        apiKey = try c.decode(String.self, forKey: .apiKey)
         useServiceAccount = try c.decode(Bool.self, forKey: .useServiceAccount)
         // Connections saved before subpath support were always verified at the
         // host root, even when the user had pasted a dashboard URL.
@@ -784,6 +800,37 @@ struct ServerConnection: Codable, Identifiable, Hashable {
 
     var displayName: String {
         name.isEmpty ? url : name
+    }
+
+    var originURL: URL? {
+        guard let parsed = parsedURL else { return nil }
+        return Self.baseURL(parsed, path: "")
+    }
+
+    static func sameOrigin(_ first: URL, _ second: URL) -> Bool {
+        guard let scheme = first.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              scheme == second.scheme?.lowercased(),
+              let host = first.host?.lowercased(), !host.isEmpty, host == second.host?.lowercased(),
+              first.user == nil, first.password == nil, second.user == nil, second.password == nil
+        else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (first.port ?? defaultPort) == (second.port ?? defaultPort)
+    }
+
+    /// External identity providers must use HTTPS. An explicitly configured
+    /// HTTP server may serve its own login and receive the return navigation.
+    static func allowsLogin(_ url: URL, from baseURL: URL) -> Bool {
+        guard url.user == nil, url.password == nil, url.host?.isEmpty == false else { return false }
+        return url.scheme?.lowercased() == "https" || sameOrigin(url, baseURL)
+    }
+
+    static func contains(_ url: URL, in baseURL: URL) -> Bool {
+        guard sameOrigin(url, baseURL),
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              isSafePath(path), isSafePath(base)
+        else { return false }
+        return base.isEmpty || base == "/" || path == base || path.hasPrefix(base + "/")
     }
 
     /// Where Grafana is served from, without a trailing slash.
@@ -799,11 +846,12 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         guard let parsed = parsedURL else { return [] }
         let prefixes = Self.prefixes(of: parsed)
         guard let basePath else { return prefixes }
-        return [basePath] + prefixes.filter { $0 != basePath }
+        return ([basePath] + prefixes.filter { $0 != basePath }).filter(Self.isSafePath)
     }
 
     /// Whether a page reached during browser sign-in means Grafana finished it.
     static func isSignedInPage(_ url: URL, baseURL: URL) -> Bool {
+        guard contains(url, in: baseURL) else { return false }
         let base = baseURL.path
         var path = url.path
         if !base.isEmpty && base != "/" {
@@ -815,19 +863,37 @@ struct ServerConnection: Codable, Identifiable, Hashable {
 
     private var parsedURL: URLComponents? {
         var urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !urlString.hasPrefix("http://") && !urlString.hasPrefix("https://") {
-            urlString = "https://" + urlString
-        }
-        return URLComponents(string: urlString)
+        if !urlString.contains("://") { urlString = "https://" + urlString }
+        guard var parsed = URLComponents(string: urlString), let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", parsed.host?.isEmpty == false,
+              parsed.user == nil, parsed.password == nil,
+              parsed.port.map({ (1...65535).contains($0) }) ?? true,
+              Self.isSafePath(parsed.percentEncodedPath)
+        else { return nil }
+        parsed.scheme = scheme
+        return parsed
     }
 
     private static func baseURL(_ parsed: URLComponents, path: String) -> URL? {
+        guard isSafePath(path) else { return nil }
         var components = URLComponents()
         components.scheme = parsed.scheme
         components.host = parsed.host
         components.port = parsed.port
         components.percentEncodedPath = path
         return components.url
+    }
+
+    private static func isSafePath(_ path: String) -> Bool {
+        guard path.isEmpty || path.hasPrefix("/"),
+              let parsed = URLComponents(string: "https://grafana.invalid" + path),
+              parsed.percentEncodedPath == path, parsed.query == nil, parsed.fragment == nil
+        else { return false }
+        return path.split(separator: "/").allSatisfy {
+            guard let segment = $0.removingPercentEncoding else { return false }
+            return segment != "." && segment != ".." && !segment.contains("/") &&
+                !segment.contains("\\") && !segment.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        }
     }
 
     /// "/a/b" → ["/a/b", "/a", ""]
