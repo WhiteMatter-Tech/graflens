@@ -39,8 +39,8 @@ struct DashboardDetailView: View {
                 GeometryReader { geometry in
                     let layout = dashboardLayout(in: geometry)
                     ScrollView {
-                        // Mount every card immediately so native requests and Grafana
-                        // pages start together, including rows below the viewport.
+                        // Mount every card immediately so rows below the viewport load
+                        // without scrolling. PanelLoadQueue paces the Grafana pages.
                         VStack(alignment: .leading, spacing: 24) {
                             dashboardSummary
                                 .frame(width: layout.division == nil ? nil : layout.trailingWidth)
