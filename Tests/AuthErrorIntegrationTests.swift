@@ -32,12 +32,10 @@ import Foundation
             fatalError("Replayed a mutation through a redirect")
         } catch GrafanaAPIError.serverError(307) { }
         let scoped = client("organization")
-        let organization = try await scoped.panelOrganizationID(browser: nil)
+        let organization = await scoped.panelOrganizationID(browser: nil)
         precondition(organization == 7)
-        do {
-            _ = try await scoped.panelOrganizationID(browser: 9)
-            fatalError("Accepted a different browser organization")
-        } catch GrafanaAPIError.organizationMismatch { }
+        let switched = await scoped.panelOrganizationID(browser: 9)
+        precondition(switched == 7, "Embeds open in the token's organization so Grafana can switch the session")
         let session = GrafanaAPIClient.makeSession(timeout: 5, policy: ServerTrustPolicy(
             connection: ServerConnection(url: "http://127.0.0.1:18768")))
         defer { session.invalidateAndCancel() }

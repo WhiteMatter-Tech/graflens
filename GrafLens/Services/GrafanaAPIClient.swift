@@ -754,12 +754,13 @@ actor GrafanaAPIClient {
         }
     }
 
-    func panelOrganizationID(browser: Int?) async throws -> Int? {
+    /// The organization embedded panels should open in. The token's own comes
+    /// first: Grafana switches a signed-in member to the `orgId` it is given, and
+    /// the page is checked against it once drawn. When Grafana won't say, use
+    /// whatever the browser session is in.
+    func panelOrganizationID(browser: Int?) async -> Int? {
         guard connection.useServiceAccount else { return browser }
-        // A browser identity alone cannot establish the API token's organization.
-        guard let id = await organizationID() else { throw GrafanaAPIError.invalidResponse }
-        guard browser == nil || browser == id else { throw GrafanaAPIError.organizationMismatch }
-        return id
+        return await organizationID() ?? browser
     }
 
     func panelEmbedURL(dashboardUID: String, panelID: Int, from: String = "now-6h", to: String = "now",

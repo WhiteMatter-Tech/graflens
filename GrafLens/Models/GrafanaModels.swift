@@ -974,11 +974,16 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         return (first.port ?? defaultPort) == (second.port ?? defaultPort)
     }
 
-    /// External identity providers must use HTTPS. An explicitly configured
-    /// HTTP server may serve its own login and receive the return navigation.
+    /// An HTTPS server never hands sign-in to an unencrypted page. A server the
+    /// user configured over HTTP may use its own login or an HTTP provider on
+    /// the same network, as home setups do.
     static func allowsLogin(_ url: URL, from baseURL: URL) -> Bool {
         guard url.user == nil, url.password == nil, url.host?.isEmpty == false else { return false }
-        return url.scheme?.lowercased() == "https" || sameOrigin(url, baseURL)
+        switch url.scheme?.lowercased() {
+        case "https": return true
+        case "http": return baseURL.scheme?.lowercased() == "http"
+        default: return false
+        }
     }
 
     static func contains(_ url: URL, in baseURL: URL) -> Bool {

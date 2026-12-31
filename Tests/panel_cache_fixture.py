@@ -37,6 +37,16 @@ class CacheHandler(Handler):
                 self.send({"message": "Sign in"}, 401)
             else:
                 self.send("<html><body><table><tr><td>12 W</td></tr></table></body></html>", content_type="text/html")
+        elif path == "/d-solo/public":
+            self.send("<html><body><table><tr><td>21 W</td></tr></table></body></html>", content_type="text/html")
+        elif path == "/d-solo/switch-organization":
+            # Grafana moves a member's session to the organization named in the URL.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if "orgId=9" in self.path:
+                self.send_header("Set-Cookie", f"grafana_session=second; HttpOnly; Path={prefix or '/'}; SameSite=Lax")
+            self.end_headers()
+            self.wfile.write(b"<html><body><table><tr><td>34 W</td></tr></table></body></html>")
         elif path.startswith("/session/"):
             # Each UUID receives a separate WebKit store, on the same origin.
             value = path.split("/")[-1]

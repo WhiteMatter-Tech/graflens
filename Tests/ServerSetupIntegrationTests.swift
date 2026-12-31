@@ -55,10 +55,7 @@ import Foundation
                                                     from: "now-6h", to: "now")
         check(image == Data("fixture-image".utf8), "Widget renders use the Grafana subpath, token organization and hideLogo")
         let unknown = GrafanaAPIClient(connection: ServerConnection(url: base + "/grafana", apiKey: "unknown"))
-        do {
-            _ = try await unknown.panelOrganizationID(browser: 3)
-            fatalError("The browser cannot vouch for a service account's organization")
-        } catch GrafanaAPIError.invalidResponse { checks += 1 }
+        check(await unknown.panelOrganizationID(browser: 3) == 3, "Use the browser's organization when Grafana won't describe the token")
 
         // Certificates
         guard let certificate = try await rejected(ServerConnection(url: secure)) else { fatalError("Expected rejection") }

@@ -330,21 +330,11 @@ struct PanelLoadRequest: Equatable {
                 : "Couldn’t load the native panel. Refresh or choose Open in browser."
             return response
         }
-        let organization: Int?
-        do {
-            organization = try await client.panelOrganizationID(browser: request.organizationID)
-        } catch GrafanaAPIError.organizationMismatch {
-            response.error = GrafanaAPIError.organizationMismatch.localizedDescription
-            return response
-        } catch {
-            response.error = "Unable to verify the dashboard’s Grafana organization. Check API access and refresh."
-            return response
-        }
-        // A first visit verifies WebKit's organization. A verified session
-        // increments its revision and reloads with the saved selections.
-        let verified = organization == request.organizationID
+        let organization = await client.panelOrganizationID(browser: request.organizationID)
+        // Always send the selections. Without them Grafana would draw its default
+        // values under the ones shown in the variable bar.
         response.webURL = await client.panelEmbedURL(dashboardUID: request.dashboardUID, panelID: panel.id,
-            from: request.from, theme: request.theme, variables: verified ? request.variables : [:],
+            from: request.from, theme: request.theme, variables: request.variables,
             organizationID: organization, dashboardSlug: request.dashboardSlug)
         if response.webURL == nil { response.error = "This server's panel URL is invalid." }
         return response
@@ -681,21 +671,18 @@ struct PanelLoadRequest: Equatable {
                         }
                         // Only the session manager may mark an existing login verified.
                         // A public panel can render without a signed-in user.
-                        if let auth = self?.auth, let id = self?.connectionID,
-                           auth.connectionID == id, auth.organizationID == nil {
+                        let expected = URLComponents(url: origin, resolvingAgainstBaseURL: false)?
+                            .queryItems?.first(where: { $0.name == "orgId" })?.value.flatMap(Int.init)
+                        // Opening a panel can also switch the session's organization.
+                        if let auth = self?.auth, let id = self?.connectionID, auth.connectionID == id,
+                           auth.organizationID == nil || (expected != nil && auth.organizationID != expected) {
                             _ = await auth.verifySession(in: webView, origin: origin)
                             guard !Task.isCancelled, self?.navigation === navigation, auth.connectionID == id else { return }
                         }
-                        if let expected = URLComponents(url: origin, resolvingAgainstBaseURL: false)?
-                            .queryItems?.first(where: { $0.name == "orgId" })?.value {
-                            guard let actual = self?.auth?.organizationID else {
-                                self?.requestSignIn()
-                                return
-                            }
-                            guard String(actual) == expected else {
-                                self?.finishWithError(GrafanaAPIError.organizationMismatch.localizedDescription)
-                                return
-                            }
+                        // No signed-in user means Grafana drew this for an anonymous viewer.
+                        if let expected, let actual = self?.auth?.organizationID, actual != expected {
+                            self?.finishWithError(GrafanaAPIError.organizationMismatch.localizedDescription)
+                            return
                         }
                     }
                     self?.isLoading = false

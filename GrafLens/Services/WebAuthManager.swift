@@ -25,10 +25,48 @@ final class WebAuthManager: ObservableObject {
         isClearing = id.map(clearing.contains) ?? false
         if let id, id.uuidString != "00000000-0000-0000-0000-000000000000" {
             dataStore = WKWebsiteDataStore(forIdentifier: id)
+            if let host = baseURL?.host { adoptSharedSession(for: id, host: host) }
         } else {
             dataStore = .nonPersistent()
         }
         sessionRevision += 1
+    }
+
+    // MARK: - Upgrading from 2.1
+
+    private static let sharedSessionPrefix = "webAuthCompleted-"
+
+    /// Through 2.1 every connection shared one browser store. Carry a connection's
+    /// sign-in into its own store once, so upgrading doesn't sign the user out.
+    private func adoptSharedSession(for id: UUID, host: String) {
+        let defaults = UserDefaults.standard
+        let key = Self.sharedSessionPrefix + id.uuidString
+        guard defaults.object(forKey: key) != nil else { return }
+        let signedIn = defaults.bool(forKey: key), store = dataStore
+        Task { [weak self] in
+            let shared = WKWebsiteDataStore.default()
+            if signedIn {
+                for cookie in await shared.httpCookieStore.allCookies() where Self.cookie(cookie.domain, matches: host) {
+                    await store.httpCookieStore.setCookie(cookie)
+                }
+            }
+            defaults.removeObject(forKey: key)
+            // Once every connection has moved, don't leave old sessions behind.
+            if !defaults.dictionaryRepresentation().contains(where: {
+                $0.key.hasPrefix(Self.sharedSessionPrefix) && $0.value as? Bool == true
+            }) {
+                await shared.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+            }
+            guard signedIn, let self, self.connectionID == id, !self.isAuthenticated, !self.isClearing else { return }
+            self.needsSignIn = false
+            self.sessionRevision += 1
+        }
+    }
+
+    static func cookie(_ domain: String, matches host: String) -> Bool {
+        let domain = domain.lowercased(), host = host.lowercased()
+        guard domain.hasPrefix(".") else { return domain == host }
+        return host == domain.dropFirst() || host.hasSuffix(domain)
     }
 
     private func reset() {
@@ -42,6 +80,11 @@ final class WebAuthManager: ObservableObject {
     func makeWebViewConfiguration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
+        // Some providers, Google among them, refuse to sign in browsers that don't
+        // identify as Safari. Panels send the same value in case a proxy ties the
+        // session to it.
+        let version = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        config.applicationNameForUserAgent = "Version/\(version).0 Mobile/15E148 Safari/604.1"
         return config
     }
 

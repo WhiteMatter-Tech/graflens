@@ -64,6 +64,7 @@ struct GrafanaLoginWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = webAuthManager.makeWebViewConfiguration()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
@@ -104,11 +105,17 @@ struct GrafanaLoginWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            // Okta Verify, Microsoft Authenticator and similar apps finish sign-in outside the page.
+            if let url = navigationAction.request.url, let scheme = url.scheme?.lowercased(),
+               !["http", "https", "about", "blob", "data", "file", "javascript"].contains(scheme) {
+                if navigationAction.targetFrame?.isMainFrame != false { UIApplication.shared.open(url) }
+                return decisionHandler(.cancel)
+            }
             guard let url = navigationAction.request.url,
                   ServerConnection.allowsLogin(url, from: login.baseURL) ||
                     url.scheme == "about" || url.scheme == "blob" else {
                 if navigationAction.targetFrame?.isMainFrame == true {
-                    login.onError("Grafana sign-in redirected to an unsupported address. External sign-in providers must use HTTPS.")
+                    login.onError("Grafana sign-in redirected to an unsupported address. A server that uses HTTPS needs an HTTPS sign-in provider.")
                 }
                 return decisionHandler(.cancel)
             }

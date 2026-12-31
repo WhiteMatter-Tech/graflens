@@ -136,6 +136,9 @@ class ConnectionManager: ObservableObject {
             }
             migrationPending = false
             SharedDataManager.removeLegacyWidgetConnection()
+        } catch is DecodingError {
+            // An unreadable list can't be repaired by retrying. Don't let it block new connections.
+            migrationPending = false
         } catch {
             migrationPending = true
             return

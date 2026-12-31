@@ -427,9 +427,9 @@ struct PanelCardView: View {
     private func openOriginal() {
         Task {
             guard let client = connectionManager.apiClient else { return }
-            let organization = try? await client.panelOrganizationID(browser: nil)
+            let organization = await client.panelOrganizationID(browser: webAuthManager.organizationID)
             guard let url = await client.panelEmbedURL(dashboardUID: dashboardUID, panelID: panel.id,
-                from: timeRange.rawValue, theme: theme, variables: organization == nil ? [:] : variables,
+                from: timeRange.rawValue, theme: theme, variables: variables,
                 organizationID: organization, dashboardSlug: dashboardSlug),
                 client.connectionID == connectionManager.activeConnection?.id else { return }
             await UIApplication.shared.open(url)

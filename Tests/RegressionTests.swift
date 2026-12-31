@@ -575,7 +575,9 @@ struct RegressionTests {
         check(ServerConnection.allowsLogin(http.appendingPathComponent("login"), from: http), "Allow explicit HTTP sign-in")
         check(ServerConnection.allowsLogin(provider, from: http), "Allow an external HTTPS sign-in provider")
         check(!ServerConnection.allowsLogin(http, from: provider), "Reject redirects from HTTPS to HTTP")
-        check(!ServerConnection.allowsLogin(URL(string: "http://idp.example/login")!, from: http), "Reject external HTTP sign-in")
+        check(ServerConnection.allowsLogin(URL(string: "http://idp.example/login")!, from: http), "An HTTP server may use an HTTP provider")
+        check(!ServerConnection.allowsLogin(URL(string: "http://idp.example/login")!, from: provider), "Reject external HTTP sign-in for an HTTPS server")
+        check(!ServerConnection.allowsLogin(URL(string: "file:///etc/hosts")!, from: http), "Reject local files")
         check(!ServerConnection.allowsLogin(URL(string: "https://user@idp.example/login")!, from: http), "Reject URL credentials")
     }
     static func authenticationResponses() throws {

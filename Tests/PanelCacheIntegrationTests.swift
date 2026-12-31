@@ -72,16 +72,16 @@ import WebKit
         let model = PanelPresentationModel()
         model.load(scoped, client: service)
         try await wait("initial organization") { model.webURL != nil }
-        try check(model.webURL?.query?.contains("orgId=7") == true && model.webURL?.query?.contains("var-site") == false,
-                  "First visit uses the token organization and waits for browser verification before sending selections")
+        try check(model.webURL?.query?.contains("orgId=7") == true && model.webURL?.query?.contains("var-site=example") == true,
+                  "First visit uses the token organization and the current selections")
         scoped.organizationID = 7
         model.load(scoped, client: service)
         try await wait("verified organization") { model.webURL?.query?.contains("var-site=example") == true }
         scoped.organizationID = 9
         model.load(scoped, client: service)
-        try await wait("conflicting organizations") { model.error != nil }
-        try check(model.webURL == nil && model.error == GrafanaAPIError.organizationMismatch.localizedDescription,
-                  "A conflicting browser organization receives no embed URL")
+        try await wait("conflicting organizations") { model.webURL != nil }
+        try check(model.error == nil && model.webURL?.query?.contains("orgId=7") == true,
+                  "A session in another organization still opens the token's, so Grafana can switch it")
         var cache: PanelSessionCache? = PanelSessionCache()
         weak var releasedModel: PanelPresentationModel?
         do {
@@ -476,6 +476,58 @@ import WebKit
         page = try await sessionPage("first", auth: auth)
         let wrongOrigin = await auth.verifySession(in: page, origin: URL(string: "http://127.0.0.1:18766")!)
         try check(!wrongOrigin, "A different port is a different origin")
+
+        auth.selectConnection(ServerConnection(id: UUID(), url: origin.absoluteString, apiKey: "fixture-token"))
+        let anonymous = PanelWebState()
+        mount(anonymous, auth: auth, url: URL(string: base + "/grafana/d-solo/public?orgId=7")!, id: UUID())
+        try await wait("anonymous panel") { !anonymous.isLoading }
+        try check(anonymous.loadedAt != nil && anonymous.error == nil && !anonymous.needsSignIn,
+                  "A panel Grafana draws for anonymous viewers needs no sign-in")
+        unmount()
+        anonymous.invalidate()
+
+        auth.selectConnection(ServerConnection(id: UUID(), url: origin.absoluteString, apiKey: "fixture-token"))
+        page = try await sessionPage("first", auth: auth)
+        try check(await auth.confirmLogin(in: page, origin: origin) && auth.organizationID == 7, "Sign in to the default organization")
+        let switching = PanelWebState()
+        mount(switching, auth: auth, url: URL(string: base + "/grafana/d-solo/switch-organization?orgId=9")!, id: UUID())
+        try await wait("organization switch") { !switching.isLoading }
+        try check(switching.loadedAt != nil && switching.error == nil && auth.organizationID == 9,
+                  "A member's session follows the token's organization")
+        unmount()
+        switching.invalidate()
+        try await sharedSessionChecks(origin: origin)
+    }
+
+    /// 2.1 kept every sign-in in the default store, with a flag per connection.
+    private func sharedSessionChecks(origin: URL) async throws {
+        let shared = WKWebsiteDataStore.default().httpCookieStore
+        for (domain, value) in [("127.0.0.1", "first"), ("identity.example", "unrelated")] {
+            await shared.setCookie(HTTPCookie(properties: [.domain: domain, .path: "/", .name: "grafana_session",
+                .value: value, .expires: Date().addingTimeInterval(3600)])!)
+        }
+        let signedIn = UUID(), signedOut = UUID()
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: "webAuthCompleted-\(signedIn.uuidString)")
+        defaults.set(false, forKey: "webAuthCompleted-\(signedOut.uuidString)")
+        let auth = WebAuthManager()
+        auth.selectConnection(ServerConnection(id: signedOut, url: origin.absoluteString))
+        try await wait("signed-out upgrade") { defaults.object(forKey: "webAuthCompleted-\(signedOut.uuidString)") == nil }
+        try check(await auth.dataStore.httpCookieStore.allCookies().isEmpty, "A signed-out connection adopts no cookies")
+        let revision = auth.sessionRevision
+        auth.selectConnection(ServerConnection(id: signedIn, url: origin.absoluteString))
+        try await wait("2.1 session") { auth.sessionRevision == revision + 2 }
+        let cookies = await auth.dataStore.httpCookieStore.allCookies()
+        try check(cookies.map(\.value) == ["first"], "Upgrading adopts only this server's cookies")
+        let remaining = await shared.allCookies()
+        try check(remaining.isEmpty, "The shared store is cleared once every connection has moved")
+        let page = try await sessionPage("check", auth: auth)
+        try check(await auth.verifySession(in: page, origin: origin), "A 2.1 browser sign-in survives the upgrade")
+        for (domain, host, expected) in [("Grafana.example", "grafana.example", true), (".example.org", "a.example.org", true),
+                                         (".example.org", "example.org", true), ("example.org", "a.example.org", false),
+                                         (".example.org", "badexample.org", false)] {
+            try check(WebAuthManager.cookie(domain, matches: host) == expected, "Cookie domain \(domain) against \(host)")
+        }
         unmount()
     }
 
