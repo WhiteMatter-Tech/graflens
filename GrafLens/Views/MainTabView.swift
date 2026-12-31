@@ -3,13 +3,26 @@ import SwiftUI
 struct MainTabView: View {
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
 
+    @Binding var widgetDashboard: WidgetDashboard?
+    @State private var dashboardPath = NavigationPath()
+
     var body: some View {
-        if #available(iOS 18.0, *) {
-            adaptiveLayout
-        } else if horizontalSizeClass == .regular {
-            iPadLayout
-        } else {
-            iPhoneLayout
+        Group {
+            if #available(iOS 18.0, *) {
+                adaptiveLayout
+            } else if horizontalSizeClass == .regular {
+                iPadLayout
+            } else {
+                iPhoneLayout
+            }
+        }
+        .onChange(of: widgetDashboard, initial: true) { _, destination in
+            guard let destination else { return }
+            adaptiveTab = .dashboards
+            selectedTab = .dashboards
+            // Replace any earlier detail so Back always returns to the list.
+            dashboardPath = NavigationPath([destination])
+            widgetDashboard = nil
         }
     }
 
@@ -21,7 +34,7 @@ struct MainTabView: View {
     private var adaptiveLayout: some View {
         TabView(selection: $adaptiveTab) {
             Tab("Dashboards", systemImage: "square.grid.2x2", value: .dashboards) {
-                DashboardListView()
+                DashboardListView(path: $dashboardPath)
             }
             Tab("Alerts", systemImage: "bell.badge", value: .alerts) {
                 AlertsView()
@@ -64,31 +77,36 @@ struct MainTabView: View {
     // MARK: - iPhone Tab Layout
 
     private var iPhoneLayout: some View {
-        TabView {
-            DashboardListView()
+        TabView(selection: $adaptiveTab) {
+            DashboardListView(path: $dashboardPath)
                 .tabItem {
                     Label("Dashboards", systemImage: "square.grid.2x2")
                 }
+                .tag(SidebarTab.dashboards)
 
             AlertsView()
                 .tabItem {
                     Label("Alerts", systemImage: "bell.badge")
                 }
+                .tag(SidebarTab.alerts)
 
             SyntheticsView()
                 .tabItem {
                     Label("Synthetics", systemImage: "waveform.path.ecg")
                 }
+                .tag(SidebarTab.synthetics)
 
             DataSourcesView()
                 .tabItem {
                     Label("Data Sources", systemImage: "server.rack")
                 }
+                .tag(SidebarTab.dataSources)
 
             SettingsView()
                 .tabItem {
                     Label("Settings", systemImage: "gear")
                 }
+                .tag(SidebarTab.settings)
         }
         .tint(.orange)
     }
@@ -134,7 +152,7 @@ struct MainTabView: View {
         } detail: {
             switch selectedTab {
             case .dashboards:
-                DashboardListView()
+                DashboardListView(path: $dashboardPath)
             case .alerts:
                 AlertsView()
             case .synthetics:

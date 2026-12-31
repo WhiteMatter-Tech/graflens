@@ -6,5 +6,9 @@
 	<array>
 		<string>group.tech.whitematter.graflens</string>
 	</array>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)tech.whitematter.graflens.shared</string>
+	</array>
 </dict>
 </plist>

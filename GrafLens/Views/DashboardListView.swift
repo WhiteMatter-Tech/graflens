@@ -5,7 +5,7 @@ struct DashboardListView: View {
     @EnvironmentObject var favoritesManager: FavoritesManager
     @StateObject private var viewModel = DashboardListViewModel()
 
-    @State private var path: [DashboardSearchResult] = []
+    @Binding var path: NavigationPath
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -40,6 +40,11 @@ struct DashboardListView: View {
                     dashboardList
                 }
             }
+            // The widget path must work before the asynchronous list search completes.
+            .navigationDestination(for: WidgetDashboard.self) { target in
+                DashboardDetailView(uid: target.uid, title: target.title, connectionID: connectionManager.activeConnection?.id)
+                    .id(target.id)
+            }
             .navigationTitle("Dashboards")
             .searchable(text: $viewModel.searchText, prompt: "Search dashboards, folders, or tags")
             .refreshable {
@@ -66,10 +71,14 @@ struct DashboardListView: View {
             SpotlightManager.indexDashboards(dashboards)
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
+            if let index = args.firstIndex(of: "--check-dashboard-load"), args.indices.contains(index + 1),
+               path.isEmpty, let target = dashboards.first(where: { $0.uid == args[index + 1] }) {
+                path.append(target)
+            }
             let uidIndex = args.firstIndex(of: "--fixture-dashboard-uid").map { args.index(after: $0) }
             let uid = uidIndex.flatMap { args.indices.contains($0) ? args[$0] : nil }
             if args.contains("--fixture-server"), args.contains("--fixture-dashboard"), path.isEmpty,
-               let dashboard = uid.flatMap({ uid in dashboards.first { $0.uid == uid } }) ?? dashboards.first { path = [dashboard] }
+               let dashboard = uid.flatMap({ uid in dashboards.first { $0.uid == uid } }) ?? dashboards.first { path.append(dashboard) }
             #endif
         }
     }
@@ -155,7 +164,7 @@ struct DashboardListView: View {
             }
         }
         .navigationDestination(for: DashboardSearchResult.self) { dashboard in
-            DashboardDetailView(uid: dashboard.uid, title: dashboard.title)
+            DashboardDetailView(uid: dashboard.uid, title: dashboard.title, connectionID: connectionManager.activeConnection?.id)
                 .onAppear {
                     favoritesManager.recordVisit(uid: dashboard.uid, title: dashboard.title, folderTitle: dashboard.folderTitle)
                 }

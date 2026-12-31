@@ -43,6 +43,7 @@ Carthage/Build/
 !default.mode2v3
 
 # Secrets
+Local.xcconfig
 *.p12
 *.mobileprovision
 *.key

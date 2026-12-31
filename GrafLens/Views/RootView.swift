@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct RootView: View {
+    @State private var widgetDashboard: WidgetDashboard?
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject var connectionManager: ConnectionManager
 
     @EnvironmentObject var favoritesManager: FavoritesManager
@@ -9,16 +11,26 @@ struct RootView: View {
     var body: some View {
         Group {
             if connectionManager.isConnected {
-                MainTabView()
+                MainTabView(widgetDashboard: $widgetDashboard)
                     .id(connectionManager.activeConnection?.id)
             } else {
                 ConnectView()
             }
         }
         .animation(.easeInOut, value: connectionManager.isConnected)
-        .onChange(of: connectionManager.activeConnection?.id, initial: true) { _, id in
-            favoritesManager.selectConnection(id)
-            webAuthManager.selectConnection(connectionManager.activeConnection)
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { connectionManager.refreshWidgets() }
+        }
+        .onOpenURL { url in
+            // Keep the latest request here until the connected navigation tree is ready.
+            if let destination = WidgetLink(url: url)?.destination() {
+                widgetDashboard = destination
+                connectionManager.refreshWidgets()
+            }
+        }
+        .onChange(of: connectionManager.activeConnection, initial: true) { _, connection in
+            favoritesManager.selectConnection(connection?.id)
+            webAuthManager.selectConnection(connection)
         }
     }
 }

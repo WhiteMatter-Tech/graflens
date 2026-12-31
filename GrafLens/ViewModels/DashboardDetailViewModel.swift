@@ -14,6 +14,7 @@ class DashboardDetailViewModel: ObservableObject {
     @Published var variables: [TemplateVariable] = []
     /// Current selection per variable name.
     @Published var selections: [String: [String]] = [:]
+    private var selectionKey: String?
 
     let dashboardUID: String
     let dashboardTitle: String
@@ -32,6 +33,11 @@ class DashboardDetailViewModel: ObservableObject {
             if !values.isEmpty { params[variable.name] = values }
         }
         return params
+    }
+
+    /// Widgets show a panel with the dashboard's own values.
+    var usesDefaultVariables: Bool {
+        allVariables.allSatisfy { (selections[$0.name] ?? $0.defaultValues) == $0.defaultValues }
     }
 
     /// All variables including hidden ones, used for value resolution.
@@ -57,6 +63,9 @@ class DashboardDetailViewModel: ObservableObject {
             dashboard = response.dashboard
             meta = response.meta
             panels = response.dashboard.allPanels
+            // Dashboard UIDs and variable names can be identical on unrelated
+            // servers. Never send a selection saved for a different connection.
+            selectionKey = "\(client.connectionID.uuidString).\(dashboardUID)"
             loadVariables(response.dashboard.templating?.list ?? [])
 
             // Cache panels for widget configuration
@@ -79,7 +88,7 @@ class DashboardDetailViewModel: ObservableObject {
         // still contribute values via `variableParams`.
         variables = list.filter { $0.hideMode != 2 }
 
-        let persisted = Self.loadPersistedSelections(uid: dashboardUID)
+        let persisted = selectionKey.flatMap { Self.loadStore()[$0] } ?? [:]
         var initial: [String: [String]] = [:]
         for variable in list {
             if let saved = persisted[variable.name], !saved.isEmpty {
@@ -92,14 +101,15 @@ class DashboardDetailViewModel: ObservableObject {
     }
 
     private func persistSelections() {
+        guard let selectionKey else { return }
         var store = Self.loadStore()
-        store[dashboardUID] = selections
+        store[selectionKey] = selections
         if let data = try? JSONEncoder().encode(store) {
             UserDefaults.standard.set(data, forKey: Self.storeKey)
         }
     }
 
-    private static let storeKey = "dashboardVariableSelections"
+    private static let storeKey = "dashboardVariableSelectionsByConnection"
 
     private static func loadStore() -> [String: [String: [String]]] {
         guard let data = UserDefaults.standard.data(forKey: storeKey),
@@ -107,10 +117,6 @@ class DashboardDetailViewModel: ObservableObject {
             return [:]
         }
         return store
-    }
-
-    private static func loadPersistedSelections(uid: String) -> [String: [String]] {
-        loadStore()[uid] ?? [:]
     }
 
     nonisolated static func panelInfoFrom(_ panel: Panel) -> PanelInfo {

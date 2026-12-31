@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @AppStorage(PanelLoadRequest.nativeOnlyKey) private var nativeOnly = false
     @EnvironmentObject var connectionManager: ConnectionManager
     @EnvironmentObject var webAuthManager: WebAuthManager
     @EnvironmentObject var storeManager: StoreManager
@@ -21,7 +22,7 @@ struct SettingsView: View {
                     Section("Active Connection") {
                         LabeledContent("Name", value: connection.displayName)
                         LabeledContent("URL", value: connection.url)
-                        LabeledContent("API Auth", value: "Service Account Token")
+                        LabeledContent("API Auth", value: connection.useServiceAccount ? "Service Account Token" : "Anonymous")
                         if let fingerprint = connection.certificateFingerprint {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Accepted Certificate (SHA-256)")
@@ -36,6 +37,7 @@ struct SettingsView: View {
 
                 // Web session
                 Section {
+                    Toggle("Native panels only", isOn: $nativeOnly)
                     HStack {
                         Text("Browser Session")
                         Spacer()
@@ -44,7 +46,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.green)
                                 .font(.caption)
                         } else {
-                            Label("Not Signed In", systemImage: "xmark.circle")
+                            Label(webAuthManager.needsSignIn ? "Sign In Needed" : "Unverified", systemImage: "person.crop.circle.badge.questionmark")
                                 .foregroundStyle(.secondary)
                                 .font(.caption)
                         }
@@ -60,7 +62,7 @@ struct SettingsView: View {
                                 Text("Clear Browser Session")
                             }
                         }
-                    } else {
+                    } else if !nativeOnly {
                         Button {
                             showLogin = true
                         } label: {
@@ -74,7 +76,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Panel Rendering")
                 } footer: {
-                    Text("Panels are rendered via embedded web views. If your Grafana uses OIDC/OAuth (e.g. Authentik), you need to sign in here so panels can load.")
+                    Text(nativeOnly ? "Panels never open an embedded browser. Use Open in browser from a panel’s menu if its data or settings are unsupported." : "Unsupported panels use your Grafana browser login. Native panels and widgets use the API connection.")
                 }
 
                 // Server info
@@ -230,7 +232,6 @@ struct SettingsView: View {
             .confirmationDialog("Disconnect?", isPresented: $showDisconnectConfirm) {
                 Button("Disconnect", role: .destructive) {
                     HapticManager.medium()
-                    webAuthManager.clearSession()
                     connectionManager.disconnect()
                 }
             } message: {

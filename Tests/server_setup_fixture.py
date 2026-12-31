@@ -3,6 +3,7 @@ import json
 import ssl
 import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -24,6 +25,25 @@ class Handler(BaseHTTPRequestHandler):
         requests[f'{path} {token}'] += 1
         if path == '/requests':
             self.reply(200, requests)
+        elif path == '/upgrade/api/health':
+            self.send_response(301)
+            self.send_header('Location', 'https://127.0.0.1:18770/api/health')
+            self.end_headers()
+        elif path == '/grafana/api/health' and token == 'escape':
+            self.send_response(302)
+            self.send_header('Location', '/elsewhere')
+            self.end_headers()
+        elif path == '/elsewhere':
+            self.reply(200, {'version': 'unexpected'})
+        elif path == '/grafana/render/d-solo/abc' and token == 'org-two':
+            query = parse_qs(urlsplit(self.path).query)
+            if query.get('hideLogo') != ['true'] or query.get('orgId') != ['2'] or query.get('panelId') != ['4']:
+                self.reply(400, {'message': 'Incorrect widget parameters'})
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.end_headers()
+            self.wfile.write(b'fixture-image')
         elif path == '/grafana/api/health' or (path == '/api/health' and self.server.server_port == 18770):
             self.reply(200, {'database': 'ok', 'version': '13.2.2'})
         elif path == '/private/api/health':

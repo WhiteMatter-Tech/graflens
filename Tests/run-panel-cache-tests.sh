@@ -27,10 +27,10 @@ with open(sys.argv[1], 'wb') as f:
         "CFBundleShortVersionString":"1.0", "MinimumOSVersion":"17.0", "LSRequiresIPhoneOS":True,
         "UIDeviceFamily":[1,2], "UILaunchScreen":{}, "UIApplicationSceneManifest":{"UIApplicationSupportsMultipleScenes":False}, "NSAppTransportSecurity":{"NSAllowsLocalNetworking":True}}, f)
 PY
-xcrun --sdk iphonesimulator swiftc -parse-as-library -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+xcrun --sdk iphonesimulator swiftc -D DEBUG -parse-as-library -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     -target "$(uname -m)-apple-ios17.0-simulator" \
-    GrafLens/Models/GrafanaModels.swift GrafLens/Models/NativePanelData.swift \
-    GrafLens/Services/ServerTrust.swift GrafLens/Services/GrafanaAPIClient.swift GrafLens/Services/WebAuthManager.swift \
+    GrafLens/Models/GrafanaModels.swift GrafLens/Models/Native*.swift \
+    GrafLens/Services/GrafanaAPIClient.swift GrafLens/Services/WebAuthManager.swift GrafLens/Services/ServerTrust.swift \
     GrafLens/Services/PanelSessionCache.swift Tests/PanelCacheIntegrationTests.swift \
     -o "$APP/PanelCacheTests"
 kill -0 "$FIXTURE_PID" || { cat "$TEST_DIR/fixture.log"; exit 1; }

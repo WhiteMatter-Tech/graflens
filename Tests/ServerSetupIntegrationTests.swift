@@ -31,6 +31,14 @@ import Foundation
         catch GrafanaAPIError.notFound { checks += 1 }
         do { _ = try await GrafanaAPIClient.locate(ServerConnection(url: base + "/private/d/abc")); fatalError("Expected a 401") }
         catch GrafanaAPIError.unauthorized { checks += 1 }
+        do {
+            _ = try await GrafanaAPIClient.locate(ServerConnection(url: base + "/upgrade"))
+            fatalError("The user should enter the HTTPS address explicitly")
+        } catch GrafanaAPIError.requiresHTTPS { checks += 1 }
+        do {
+            _ = try await GrafanaAPIClient(connection: ServerConnection(url: base + "/grafana", apiKey: "escape")).checkHealth()
+            fatalError("Followed a redirect outside the configured subpath")
+        } catch GrafanaAPIError.serverError(302) { checks += 1 }
 
         // Organizations
         let two = try await orgID("org-two")
@@ -41,6 +49,13 @@ import Foundation
         let requests = try JSONDecoder().decode([String: Int].self, from: data)
         check(requests["/grafana/api/org org-two"] == 1, "Panels must share one organization lookup")
         check(requests["/grafana/api/org "] == 1, "A refused lookup must not repeat for every panel")
+        check(requests["/elsewhere escape"] == nil, "The service token must stay within the verified subpath")
+        let nested = GrafanaAPIClient(connection: ServerConnection(url: base + "/grafana", apiKey: "org-two"))
+        let image = await nested.renderedPanelImage(dashboardUID: "abc", panelID: 4, width: 400, height: 200,
+                                                    from: "now-6h", to: "now")
+        check(image == Data("fixture-image".utf8), "Widget renders use the Grafana subpath, token organization and hideLogo")
+        let unknown = GrafanaAPIClient(connection: ServerConnection(url: base + "/grafana", apiKey: "unknown"))
+        check(await unknown.panelOrganizationID(browser: 3) == 3, "Use the browser's organization when Grafana won't describe the token")
 
         // Certificates
         guard let certificate = try await rejected(ServerConnection(url: secure)) else { fatalError("Expected rejection") }
