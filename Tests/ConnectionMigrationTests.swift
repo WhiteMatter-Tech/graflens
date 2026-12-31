@@ -69,10 +69,15 @@ struct ConnectionMigrationTests {
             precondition(!connection.useServiceAccount && connection.apiKey.isEmpty)
         }
 
+        let widget = SavedConnectionMigration.legacyConnection(try JSONEncoder().encode(second))
+        precondition(widget?.id == retried && widget?.apiKey == second.apiKey && widget?.basePath == second.basePath
+                     && widget?.certificateFingerprint == fingerprint, "Widgets keep working before the app migrates")
         let cleaned = try JSONEncoder().encode(result.connections)
         let cleanedText = String(decoding: cleaned, as: UTF8.self)
         precondition(!cleanedText.contains("synthetic-token") && !cleanedText.contains("synthetic-newer-token"))
         precondition(!cleanedText.contains("sample=discard") && !cleanedText.contains("query=discard"))
+        let modern = try JSONEncoder().encode(result.connections[0])
+        precondition(SavedConnectionMigration.legacyConnection(modern) == nil)
         let rollback = try JSONDecoder().decode([LegacyConnection].self, from: cleaned)
         precondition(rollback.allSatisfy { $0.apiKey.isEmpty })
         precondition(rollback[1].basePath == second.basePath && rollback[1].certificateFingerprint == fingerprint)

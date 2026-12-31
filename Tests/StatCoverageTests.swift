@@ -51,8 +51,36 @@ struct StatCoverageTests {
         precondition(rows.map(\.label) == ["East · Input", "West output", "Estimate"])
         precondition(rows.map(\.value) == [0, nil, 10.5] && rows.map(\.formatted).prefix(2) == ["Off", "Missing"])
         precondition(rows.last?.fixedColor == "purple" && rows.last?.decimals == 1)
-        let missing = try readings(east, "")
-        precondition(missing.last?.label == "Estimate" && missing.last?.formatted == "Missing")
+        do {
+            _ = try readings(east, "")
+            fatalError("A null mapping must not describe a series that wasn't returned")
+        } catch NativePanelError.unsupported {}
+        let unmapped = try panel(group.replacingOccurrences(of: "null+nan", with: "null").replacingOccurrences(
+            of: #"{"type":"special","options":{"match":"null","result":{"text":"Missing","color":"gray"}}},"#, with: ""))
+        let plain = NativePanelConfiguration.supported(unmapped)!
+        let absent = try plain.statGroup!.decode(try json(#"{"results":{"A":{"frames":[\#(east)]},"B":{"frames":[]}}}"#),
+                                                 targets: targets, configuration: plain)
+        precondition(absent.last?.label == "Estimate" && absent.last?.formatted == "Unknown")
+        for mode in ["background", "background_solid"] {
+            let hidden = try panel(#"""
+                {"type":"stat","datasource":{"uid":"metrics","type":"prometheus"},
+                 "options":{"colorMode":"\#(mode)","reduceOptions":{"calcs":["lastNotNull"]}},
+                 "targets":[{"refId":"A","expr":"up"},{"refId":"B","expr":"down","hide":true}],
+                 "fieldConfig":{"defaults":{"unit":"short"},"overrides":[]}}
+                """#)
+            precondition(hidden.isNumberPanel && NativePanelConfiguration.supported(hidden)?.isMultiStat == false,
+                         "A hidden query must not change a stat's layout")
+        }
+        for expr in [#"up{env=\"[[env]]\"}"#, #"up{env=~\"[[env:regex]]\"}"#] {
+            let legacy = try panel(#"{"type":"stat","datasource":{"uid":"m","type":"prometheus"},"options":{"reduceOptions":{"calcs":["lastNotNull"]}},"targets":[{"refId":"A","expr":"\#(expr)"}]}"#)
+            precondition(NativePanelConfiguration.supported(legacy) == nil, "Legacy variables need Grafana")
+        }
+        let posix = try panel(#"{"type":"stat","datasource":{"uid":"m","type":"prometheus"},"options":{"reduceOptions":{"calcs":["lastNotNull"]}},"targets":[{"refId":"A","expr":"up{env=~\"[[:alpha:]]+\"}"}]}"#)
+        precondition(NativePanelConfiguration.supported(posix) != nil, "A character class is not a variable")
+        for (entities, valid) in [("[null,null]", true), (#"[null,{"Inf":[1]}]"#, false)] {
+            let response = try json(#"{"results":{"A":{"frames":[{"data":{"values":[[1,2],[7,null]],"entities":\#(entities)}}]}}}"#)
+            precondition(((try? NativeFrameDecoder.checkSpecialValues(response)) != nil) == valid, "Infinity must not read as an older sample")
+        }
         let repeated = east.replacingOccurrences(of: "[1000],[0]", with: "[1000,2000],[0,1]")
         for invalid in [repeated, east.replacingOccurrences(of: "East", with: ""), east + "," + east] {
             do {

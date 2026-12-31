@@ -66,6 +66,11 @@ import Foundation
         let query = Panel(document: try json(#"{"targets":[{"interval":"30s","expr":"rate(m[$__interval]) / $__range_s"}]}"#).object!)
         precondition(query.resolvingRange("now-1h").document["targets"]?.array?.first?["expr"] == .string("rate(m[30s]) / 3600"))
         precondition(query.resolvingRange("now-1d").document["targets"]?.array?.first?["expr"] == .string("rate(m[144s]) / 86400"))
+        let sparse = Panel(document: try json(#"{"maxDataPoints":60,"targets":[{"interval":"30s","expr":"rate(m[$__interval])"}]}"#).object!)
+        precondition(sparse.resolvingRange("now-1h").document["targets"]?.array?.first?["expr"] == .string("rate(m[60s])"))
+        let unknown = Panel(document: try json(#"{"targets":[{"expr":"rate(m[$__interval])"}]}"#).object!)
+        precondition(unknown.resolvingRange("now-1h").document["targets"]?.array?.first?["expr"] == .string("rate(m[$__interval])"),
+                     "Without a minimum interval, Grafana must choose one")
         print("PASS: log ranges, Live measurements, calendar days and interval macros")
     }
 }

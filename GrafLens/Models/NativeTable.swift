@@ -574,6 +574,10 @@ struct NativeTable {
             text = Date(timeIntervalSince1970: number / 1000).formatted(date: .abbreviated, time: .standard)
         } else if style.unit == "dtdurations" {
             guard (0...31_622_400_000).contains(number) else { throw NativePanelError.unsupported }
+            // Whole seconds would turn 250 ms into zero.
+            if number < 60, number != number.rounded() {
+                return Cell(text: MetricFormat.string(number, unit: style.unit, decimals: style.decimals), color: nil)
+            }
             let seconds = Int(number.rounded())
             let parts = [(86_400, "d"), (3600, "h"), (60, "m"), (1, "s")]
             let values = parts.enumerated().compactMap { index, part -> String? in

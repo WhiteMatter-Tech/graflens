@@ -261,6 +261,7 @@ actor GrafanaAPIClient {
 
     func queryNativePanel(_ panel: Panel, from: String, to: String = "now", annotationDashboardUID: String? = nil,
                           now: Date = Date(), dayStart: Date? = nil) async throws -> NativePanelResult {
+        let panel = panel.withoutHiddenTargets
         guard let configuration = NativePanelConfiguration.supported(panel) else { throw NativePanelError.unsupported }
         let targets = (panel.document["targets"]?.array ?? []).compactMap(\.object).filter { $0["hide"]?.bool != true }
         var queries: [JSONValue] = []
@@ -309,8 +310,8 @@ actor GrafanaAPIClient {
             query["datasource"] = ds
             query["range"] = .bool(!instant)
             query["instant"] = .bool(instant)
-            query["maxDataPoints"] = .integer(600)
-            let step = Panel.intervalSeconds(Int(seconds), panel: panel.document["interval"], target: target["interval"])
+            query["maxDataPoints"] = .integer(Int64(panel.maxDataPoints))
+            let step = Panel.intervalSeconds(Int(seconds), panel: panel.document["interval"], target: target["interval"], points: panel.maxDataPoints)
             query["intervalMs"] = .integer(Int64(step.map { Double($0 * 1000) } ?? max(seconds * 1000 / 600, 1000)))
             queries.append(.object(query))
         }
@@ -378,7 +379,9 @@ actor GrafanaAPIClient {
         let body: [String: JSONValue] = ["queries": .array(queries),
             "from": .string(String(Int64(from.timeIntervalSince1970 * 1000))),
             "to": .string(String(Int64(to.timeIntervalSince1970 * 1000)))]
-        return try await postRequest(path: "/api/ds/query", body: body)
+        let response: JSONValue = try await postRequest(path: "/api/ds/query", body: body)
+        try NativeFrameDecoder.checkSpecialValues(response)
+        return response
     }
 
     /// Fetch the initial Grafana Live measurement on each refresh. Keep no streaming

@@ -135,7 +135,7 @@ struct DashboardDetailView: View {
         .sheet(item: $selectedPanel) { panel in
             PanelFullScreenView(panel: panel, dashboardUID: viewModel.dashboardUID, timeRange: selectedTimeRange,
                 panels: viewModel.panels.filter { $0.type != "row" }.map(preparedPanel), allowsNative: allowsNative, includeAnnotations: viewModel.dashboard?.hasNativeAnnotations ?? false,
-                variables: viewModel.variableParams, dashboardSlug: dashboardSlug, refresh: refresh)
+                variables: viewModel.variableParams, savesForWidget: viewModel.usesDefaultVariables, dashboardSlug: dashboardSlug, refresh: refresh)
         }
         .modifier(WebPanelSignIn(showLogin: $showLogin))
         .onChange(of: nativeOnly) { _, enabled in
@@ -286,7 +286,7 @@ struct DashboardDetailView: View {
                         let panel = preparedPanel(row.panels[index])
                         PanelCardView(panel: panel, dashboardUID: viewModel.dashboardUID, timeRange: selectedTimeRange,
                             refreshID: refreshID, manualRefreshID: manualRefreshID, allowsNative: allowsNative, includeAnnotations: viewModel.dashboard?.hasNativeAnnotations ?? false,
-                            variables: viewModel.variableParams, dashboardSlug: dashboardSlug, cache: panelCache, onExpand: { HapticManager.light(); selectedPanel = panel })
+                            variables: viewModel.variableParams, savesForWidget: viewModel.usesDefaultVariables, dashboardSlug: dashboardSlug, cache: panelCache, onExpand: { HapticManager.light(); selectedPanel = panel })
                             .id(panel.id)
                             #if DEBUG
                             .onGeometryChange(for: Bool.self) { geometry in

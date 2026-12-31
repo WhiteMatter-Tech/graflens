@@ -35,6 +35,11 @@ class DashboardDetailViewModel: ObservableObject {
         return params
     }
 
+    /// Widgets show a panel with the dashboard's own values.
+    var usesDefaultVariables: Bool {
+        allVariables.allSatisfy { (selections[$0.name] ?? $0.defaultValues) == $0.defaultValues }
+    }
+
     /// All variables including hidden ones, used for value resolution.
     private var allVariables: [TemplateVariable] {
         dashboard?.templating?.list ?? []

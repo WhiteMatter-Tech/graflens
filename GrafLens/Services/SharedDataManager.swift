@@ -3,6 +3,7 @@ import Foundation
 /// Shared data access between main app and widget extension via App Groups
 enum SharedDataManager {
     private static let activeConnectionKey = "widgetActiveConnectionMetadata"
+    private static let legacyConnectionKey = "widgetActiveConnection"
     static let appGroupID = "group.tech.whitematter.graflens"
 
     static var sharedDefaults: UserDefaults? {
@@ -17,7 +18,7 @@ enum SharedDataManager {
     }
 
     static func removeLegacyWidgetConnection() {
-        sharedDefaults?.removeObject(forKey: "widgetActiveConnection")
+        sharedDefaults?.removeObject(forKey: legacyConnectionKey)
     }
 
     // MARK: - Connection
@@ -29,9 +30,12 @@ enum SharedDataManager {
     }
 
     static func loadActiveConnection() -> ServerConnection? {
-        guard let defaults = sharedDefaults,
-              let data = defaults.data(forKey: activeConnectionKey),
-              var connection = try? JSONDecoder().decode(ServerConnection.self, from: data),
+        guard let defaults = sharedDefaults else { return nil }
+        guard let data = defaults.data(forKey: activeConnectionKey) else {
+            // After an update, widgets can run before the app has moved the token.
+            return defaults.data(forKey: legacyConnectionKey).flatMap(SavedConnectionMigration.legacyConnection)
+        }
+        guard var connection = try? JSONDecoder().decode(ServerConnection.self, from: data),
               connection.baseURL != nil else { return nil }
         if connection.useServiceAccount {
             guard let token = try? KeychainManager.readAPIKey(forConnectionID: connection.id), !token.isEmpty else { return nil }
@@ -172,6 +176,16 @@ enum SavedConnectionMigration {
             isLegacy = try values.decodeIfPresent(Int.self, forKey: .credentialStorageVersion) == nil
             inlineToken = try values.decodeIfPresent(String.self, forKey: .apiKey)
         }
+    }
+
+    /// The connection 2.1 shared with its widgets, including the inline token.
+    static func legacyConnection(_ data: Data) -> ServerConnection? {
+        guard let record = try? JSONDecoder().decode(Record.self, from: data), record.isLegacy,
+              record.connection.baseURL != nil else { return nil }
+        var connection = record.connection
+        connection.apiKey = connection.useServiceAccount ? record.inlineToken ?? "" : ""
+        if connection.apiKey.isEmpty { connection.useServiceAccount = false }
+        return connection
     }
 
     static func load(

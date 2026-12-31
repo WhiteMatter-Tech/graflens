@@ -62,6 +62,8 @@ enum NativeStatGroup {
             guard let group = groups[ref] else {
                 // A filtered-out query alongside other targets is still visibly missing.
                 if targets.count > 1 {
+                    // A null mapping such as "OK" describes a null sample, not an absent series.
+                    guard configuration.mapping(for: nil) == nil else { throw NativePanelError.unsupported }
                     let name = legend.contains("{{") ? "Query \(ref)" : legend
                     guard names.insert(name).inserted else { throw NativePanelError.unsupported }
                     readings.append(NativeStatReading(id: ref, label: name, unit: configuration.unit,

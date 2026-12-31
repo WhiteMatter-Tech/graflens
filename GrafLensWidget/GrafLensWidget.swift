@@ -196,20 +196,26 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
         let from = "now-\(configuration.timeRange ?? "6h")"
         let client = GrafanaAPIClient(connection: connection)
         var reading: String?
+        var readingDate: Date?
+        var isChart = false
         if let detail = try? await client.getDashboard(uid: panel.dashboardUID).dashboard,
            detail.allowsNativeRendering,
            let definition = detail.allPanels.first(where: { $0.id == panel.panelID }),
            let format = NativePanelConfiguration.supported(definition),
            let result = try? await client.queryNativePanel(definition, from: from) {
             reading = result.widgetReading(configuration: format)
+            readingDate = result.widgetReadingDate(configuration: format)
+            isChart = format.kind == "timeseries"
         }
         guard SharedDataManager.loadActiveConnection()?.id == connection.id else { return .unconfigured }
-        let snapshot = reading == nil ? SharedDataManager.loadPanelSnapshot(
+        // A chart is more useful than its last value, so use the value only without an image.
+        let wantsImage = reading == nil || isChart
+        let snapshot = wantsImage ? SharedDataManager.loadPanelSnapshot(
             connectionID: connection.id, dashboardUID: panel.dashboardUID,
             panelID: panel.panelID, from: from, theme: "dark"
         ) : nil
         var imageData = snapshot?.imageData
-        if reading == nil && imageData == nil {
+        if wantsImage && imageData == nil {
             let (width, height): (Int, Int) = {
                 switch family {
                 case .systemSmall:  return (400, 400)
@@ -227,8 +233,9 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
         }
 
         guard SharedDataManager.loadActiveConnection()?.id == connection.id else { return .unconfigured }
+        if imageData != nil { reading = nil }
         return PanelWidgetEntry(
-            date: snapshot?.capturedAt ?? Date(),
+            date: snapshot?.capturedAt ?? (reading == nil ? nil : readingDate) ?? Date(),
             dashboardTitle: dashboard.title,
             panelTitle: panel.title,
             panelImageData: imageData,

@@ -51,6 +51,8 @@ struct NativePanelConfiguration {
     }
 
     static func supported(_ panel: Panel) -> NativePanelConfiguration? {
+        let panel = panel.withoutHiddenTargets
+        guard !JSONValue.object(panel.document).containsLegacyVariable else { return nil }
         var document = panel.document
         if document["links"] != nil {
             guard NativePanelLinks.supports(panel) else { return nil }
@@ -587,8 +589,19 @@ struct NativePanelResult {
     }
 
     func widgetReading(configuration: NativePanelConfiguration) -> String? {
-        guard series.count == 1 else { return nil }
+        guard series.count == 1, let line = series.first else { return nil }
+        // A chart series can have its own unit and decimals.
+        if configuration.kind == "timeseries" {
+            return configuration.formattedReading(statValue(configuration: configuration), for: line)
+        }
         return statPrimaryText(configuration: configuration)
+    }
+
+    /// When the widget's reading was measured, which can be long before the query.
+    func widgetReadingDate(configuration: NativePanelConfiguration) -> Date {
+        let samples = series.first?.samples ?? []
+        let sample = configuration.reducer == "last" ? samples.last : samples.last { $0.value != nil }
+        return min(sample?.timestamp ?? loadedAt, loadedAt)
     }
 }
 
@@ -612,6 +625,21 @@ enum NativePanelError: LocalizedError {
 }
 
 enum NativeFrameDecoder {
+    /// Enough for a long multi-series chart. Larger results stay in Grafana.
+    static let sampleLimit = 150_000
+
+    /// Grafana encodes NaN and infinities as null and lists them separately.
+    /// Reading only the null would show an older sample as the latest.
+    static func checkSpecialValues(_ response: JSONValue) throws {
+        for result in (response["results"]?.object ?? [:]).values {
+            for frame in result["frames"]?.array ?? [] {
+                guard frame["data"]?["entities"]?.array?.allSatisfy({ $0 == .null }) != false else {
+                    throw NativePanelError.unsupported
+                }
+            }
+        }
+    }
+
     /// Templates are scanned once. A missing label contributes an empty field.
     /// Never interpret braces in a returned label as another template.
     static func legendName(_ template: String, labels: [String: String], fallback: String) throws -> String {
@@ -656,6 +684,7 @@ enum NativeFrameDecoder {
         guard let results = response["results"]?.object else { throw NativePanelError.invalidFrames }
         var series: [NativeSeries] = []
         var seenIDs: Set<String> = []
+        var sampleCount = 0
         for target in targets {
             let ref = target["refId"]?.string ?? "A"
             guard let result = results[ref] else { throw NativePanelError.invalidFrames }
@@ -672,13 +701,17 @@ enum NativeFrameDecoder {
                 for (fieldIndex, field) in fields.enumerated() where field["type"]?.string == "number" {
                     guard series.count < limit else { throw NativePanelError.unsupported }
                     guard let values = columns[fieldIndex].array, values.count == timestamps.count else { throw NativePanelError.invalidFrames }
+                    sampleCount += values.count
+                    guard sampleCount <= sampleLimit else { throw NativePanelError.unsupported }
                     let rawLabels = field["labels"]?.object ?? [:]
                     let labels = rawLabels.compactMapValues(\.string)
                     guard labels.count == rawLabels.count else { throw NativePanelError.invalidFrames }
                     let labelText = labels.keys.sorted().map { "\($0)=\(labels[$0] ?? "")" }.joined(separator: ", ")
                     let base = field["config"]?["displayNameFromDS"]?.string ?? field["name"]?.string ?? ref
                     var name = labelText.isEmpty || field["config"]?["displayNameFromDS"]?.string != nil ? base : "\(base) {\(labelText)}"
-                    if let template = target["legendFormat"]?.string, !template.isEmpty, template != "__auto" {
+                    // A name from the data source already has the legend format applied.
+                    if field["config"]?["displayNameFromDS"]?.string?.isEmpty != false,
+                       let template = target["legendFormat"]?.string, !template.isEmpty, template != "__auto" {
                         name = try legendName(template, labels: labels, fallback: name)
                     }
                     var samples: [NativeSample] = []
@@ -814,6 +847,17 @@ enum MetricFormat {
 }
 
 extension JSONValue {
+    /// `[[name]]` and `[[name:format]]`, which Grafana still substitutes.
+    var containsLegacyVariable: Bool {
+        switch self {
+        case .string(let s):
+            return s.contains("[[") && s.range(of: #"\[\[\w+(:\w+)?\]\]"#, options: .regularExpression) != nil
+        case .object(let d): return d.values.contains { $0.containsLegacyVariable }
+        case .array(let a): return a.contains { $0.containsLegacyVariable }
+        default: return false
+        }
+    }
+
     var containsVariable: Bool {
         switch self {
         case .string(let s): return s.contains("$")

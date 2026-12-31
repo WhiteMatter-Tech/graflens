@@ -43,6 +43,7 @@ struct PanelCardView: View {
     var allowsNative = true
     var includeAnnotations = false
     var variables: [String: [String]] = [:]
+    var savesForWidget = true
     let dashboardSlug: String?
     var expanded = false
     var onExpand: (() -> Void)?
@@ -76,13 +77,13 @@ struct PanelCardView: View {
     }
     init(panel: Panel, dashboardUID: String, timeRange: TimeRangeOption,
          refreshID: Int = 0, manualRefreshID: Int = 0, allowsNative: Bool = true, includeAnnotations: Bool = false,
-         variables: [String: [String]] = [:], dashboardSlug: String? = nil, expanded: Bool = false, cache: PanelSessionCache, onExpand: (() -> Void)? = nil) {
+         variables: [String: [String]] = [:], savesForWidget: Bool = true, dashboardSlug: String? = nil, expanded: Bool = false, cache: PanelSessionCache, onExpand: (() -> Void)? = nil) {
         self.dashboardSlug = dashboardSlug
         self.panel = panel.resolvingRange(timeRange.rawValue)
         self.dashboardUID = dashboardUID; self.timeRange = timeRange
         self.refreshID = refreshID; self.manualRefreshID = manualRefreshID
         self.allowsNative = allowsNative; self.includeAnnotations = includeAnnotations
-        self.variables = variables; self.expanded = expanded; self.onExpand = onExpand
+        self.variables = variables; self.savesForWidget = savesForWidget; self.expanded = expanded; self.onExpand = onExpand
         let model = cache.model(for: panel.id)
         _model = ObservedObject(wrappedValue: model)
         _webState = ObservedObject(wrappedValue: model.webState)
@@ -117,7 +118,6 @@ struct PanelCardView: View {
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.primary.opacity(0.06), lineWidth: 1))
         .preference(key: BrowserLoginNeeded.self, value: webState.needsSignIn && embeddedURL != nil)
         .task(id: identity) {
-            sharedImage = nil
             model.load(identity, client: connectionManager.apiClient)
         }
         .onChange(of: model.result?.loadedAt) { _, date in
@@ -397,7 +397,7 @@ struct PanelCardView: View {
                 image = try await webState.snapshot()
             }
             guard requestIdentity == identity, !Task.isCancelled else { return }
-            if variables.isEmpty, let data = image.jpegData(compressionQuality: 0.9) {
+            if savesForWidget, let data = image.jpegData(compressionQuality: 0.9) {
                 SharedDataManager.savePanelSnapshot(connectionID: connectionID, dashboardUID: dashboardUID,
                     panelID: panel.id, from: timeRange.rawValue, theme: theme, imageData: data)
             }
@@ -409,7 +409,7 @@ struct PanelCardView: View {
     @MainActor private func cacheNativeSnapshot() {
         // The widget has no variable picker. Never show a filtered result for
         // the default query, or substitute one series of a multi-series panel.
-        guard variables.isEmpty, let result = model.result, let config = model.configuration,
+        guard savesForWidget, let result = model.result, let config = model.configuration,
               case .metrics = result.content,
               let connectionID = connectionManager.activeConnection?.id else { return }
         let content = VStack(alignment: .leading, spacing: 0) {
@@ -475,6 +475,7 @@ struct PanelFullScreenView: View {
     let allowsNative: Bool
     let includeAnnotations: Bool
     let variables: [String: [String]]
+    let savesForWidget: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var timeRange: TimeRangeOption
     @State private var currentIndex: Int
@@ -484,19 +485,20 @@ struct PanelFullScreenView: View {
     @State private var manualRefreshID = 0
     @State private var showAnnotation = false
     let refresh: DashboardRefresh
-    init(panel: Panel, dashboardUID: String, timeRange: TimeRangeOption, panels: [Panel] = [], allowsNative: Bool = true, includeAnnotations: Bool = false, variables: [String: [String]] = [:], dashboardSlug: String? = nil, refresh: DashboardRefresh) {
+    init(panel: Panel, dashboardUID: String, timeRange: TimeRangeOption, panels: [Panel] = [], allowsNative: Bool = true, includeAnnotations: Bool = false, variables: [String: [String]] = [:], savesForWidget: Bool = true, dashboardSlug: String? = nil, refresh: DashboardRefresh) {
         self.refresh = refresh
         self.dashboardSlug = dashboardSlug
         self.panel = panel; self.dashboardUID = dashboardUID; self.panels = panels; self.allowsNative = allowsNative; self.includeAnnotations = includeAnnotations
-        self.variables = variables
+        self.variables = variables; self.savesForWidget = savesForWidget
         _timeRange = State(initialValue: timeRange)
         _currentIndex = State(initialValue: panels.firstIndex(where: { $0.id == panel.id }) ?? 0)
     }
-    private var currentPanel: Panel { panels.isEmpty ? panel : panels[currentIndex] }
+    // A refresh can shorten the dashboard while this is open.
+    private var currentPanel: Panel { panels.indices.contains(currentIndex) ? panels[currentIndex] : panels.last ?? panel }
     var body: some View {
         NavigationStack {
             ScrollView {
-                PanelCardView(panel: currentPanel, dashboardUID: dashboardUID, timeRange: timeRange, refreshID: refreshID, manualRefreshID: manualRefreshID, allowsNative: allowsNative, includeAnnotations: includeAnnotations, variables: variables, dashboardSlug: dashboardSlug, expanded: true, cache: panelCache)
+                PanelCardView(panel: currentPanel, dashboardUID: dashboardUID, timeRange: timeRange, refreshID: refreshID, manualRefreshID: manualRefreshID, allowsNative: allowsNative, includeAnnotations: includeAnnotations, variables: variables, savesForWidget: savesForWidget, dashboardSlug: dashboardSlug, expanded: true, cache: panelCache)
                     .id(currentPanel.id).padding()
             }
             .background(Color(.systemGroupedBackground))
@@ -513,11 +515,11 @@ struct PanelFullScreenView: View {
                 }
                 if panels.count > 1 {
                     ToolbarItemGroup(placement: .bottomBar) {
-                        Button { currentIndex -= 1 } label: { Label("Previous", systemImage: "chevron.left") }.disabled(currentIndex == 0)
+                        Button { currentIndex = min(currentIndex, panels.count) - 1 } label: { Label("Previous", systemImage: "chevron.left") }.disabled(currentIndex == 0)
                         Spacer()
-                        Text("\(currentIndex + 1) of \(panels.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text("\(min(currentIndex + 1, panels.count)) of \(panels.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
-                        Button { currentIndex += 1 } label: { Label("Next", systemImage: "chevron.right") }.disabled(currentIndex == panels.count - 1)
+                        Button { currentIndex += 1 } label: { Label("Next", systemImage: "chevron.right") }.disabled(currentIndex >= panels.count - 1)
                     }
                 }
             }

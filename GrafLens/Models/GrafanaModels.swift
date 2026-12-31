@@ -101,7 +101,10 @@ extension Panel {
         var copy = document
         copy["targets"] = .array((document["targets"]?.array ?? []).map { target in
             guard var item = target.object, let expr = item["expr"]?.string else { return target }
-            let step = Self.intervalSeconds(seconds, panel: document["interval"], target: item["interval"])
+            // Grafana's own $__interval also depends on the data source's scrape
+            // interval, which isn't known here. A guess below it returns no rate.
+            let hasInterval = [document["interval"], item["interval"]].contains { $0?.string?.isEmpty == false }
+            let step = hasInterval ? Self.intervalSeconds(seconds, panel: document["interval"], target: item["interval"], points: maxDataPoints) : nil
             var resolved = expr.replacingOccurrences(of: "[$__range]", with: "[\(duration)]")
                 .replacingOccurrences(of: "[$__range:", with: "[\(duration):")
                 .replacingOccurrences(of: #"/\s*\$__range_s\b"#, with: "/ \(seconds)", options: .regularExpression)
@@ -112,8 +115,20 @@ extension Panel {
         return Panel(document: copy)
     }
 
-    static func intervalSeconds(_ seconds: Int, panel: JSONValue?, target: JSONValue?) -> Int? {
-        var step = max(1, (seconds + 599) / 600)
+    var maxDataPoints: Int { min(max(document["maxDataPoints"]?.int ?? 600, 1), 600) }
+
+    /// Hidden queries never reach the chart, so they can't affect how it's drawn.
+    var withoutHiddenTargets: Panel {
+        guard let targets = document["targets"]?.array, targets.contains(where: { $0["hide"]?.bool == true }) else { return self }
+        var copy = self
+        var visible = document
+        visible["targets"] = .array(targets.filter { $0["hide"]?.bool != true })
+        copy.document = visible
+        return copy
+    }
+
+    static func intervalSeconds(_ seconds: Int, panel: JSONValue?, target: JSONValue?, points: Int = 600) -> Int? {
+        var step = max(1, (seconds + points - 1) / points)
         for setting in [panel, target].compactMap({ $0 }) where setting != .string("") {
             guard let raw = setting.string, let unit = raw.last,
                   let n = Int(raw.dropLast()), (1...86400).contains(n),
@@ -298,7 +313,7 @@ struct Row: Codable {
 }
 
 struct Panel: Codable, Identifiable {
-    let document: [String: JSONValue]
+    private(set) var document: [String: JSONValue]
     // Transient dashboard context, never part of the stored panel JSON.
     var dayZone: TimeZone?
     init(document: [String: JSONValue]) { self.document = document }
@@ -311,8 +326,9 @@ struct Panel: Codable, Identifiable {
     var title: String? { document["title"]?.string }
     var type: String? { document["type"]?.string }
     var isNumberPanel: Bool {
-        (type == "stat" || type == "singlestat") && (document["targets"]?.array?.count ?? 0) <= 1
-            && !NativeStatGroup.isVector(self)
+        let visible = withoutHiddenTargets
+        return (type == "stat" || type == "singlestat") && (visible.document["targets"]?.array?.count ?? 0) <= 1
+            && !NativeStatGroup.isVector(visible)
     }
     var description: String? { document["description"]?.string }
     var gridPos: GridPos? { document["gridPos"]?.decode() }

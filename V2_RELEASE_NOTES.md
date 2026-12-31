@@ -25,7 +25,7 @@
 - Panel requests respond to time range, appearance, authentication, and manual refresh changes. Auto-refresh defaults to Off. Optional 30-second, one-minute and five-minute timers refresh native readings while preserving active web panels. Closing a sheet no longer forces a reload.
 - Obsolete loads cannot replace a more recent load. Switching servers recreates the browsing/navigation state. Favorites, recents, authentication indicators, and widget caches are scoped to the connection.
 - Sharing captures the current panel on demand, displays preparation state, and rejects images from obsolete requests. Native panels export high-resolution images.
-- The panel widget first tries a native reading. It can reuse a recent matching snapshot or fetch a Grafana-rendered image. Two additional widgets are available for custom builds.
+- The panel widget shows a native reading for stats and gauges, with the time it was measured. Charts keep their recent snapshot or Grafana-rendered image, and show the latest value when neither is available. Two additional widgets are available for custom builds.
 - The iOS widget is excluded from Mac Catalyst embedding, fixing a pre-existing Mac packaging failure.
 
 ## Native rendering and upgrades
@@ -47,8 +47,14 @@ refresh behavior, widget options and reproducible test commands.
   require you to re-enter service tokens because their preference field is
   now empty. Version 2.0 cannot use 2.1 subpaths or certificate exceptions.
 - Browser sign-in and variable selections are scoped to a saved connection.
-  Users may need to sign in again and reselect variables. Older unscoped widget
-  identifiers require reselecting the dashboard and panel.
+  An existing 2.1 browser session moves to its connection on the first launch.
+  Signing in again later may ask for your identity provider's password, because
+  its own session isn't copied. Variables need to be reselected once.
+- Browser sign-in works without an API token for servers that let anonymous
+  viewers list dashboards, and for embedded panels on every server. Panels
+  drawn for anonymous viewers don't ask for a login. When a session belongs to
+  another organization, Grafana switches it to the token's if the user is a member.
+- Older unscoped widget identifiers require reselecting the dashboard and panel.
 
 ## Validation
 
