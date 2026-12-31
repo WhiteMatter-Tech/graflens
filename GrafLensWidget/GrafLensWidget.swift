@@ -11,6 +11,7 @@ struct PanelWidgetEntry: TimelineEntry {
     let panelImageData: Data?
     let connectionName: String?
     let isPlaceholder: Bool
+    var reading: String?
 
     static var placeholder: PanelWidgetEntry {
         PanelWidgetEntry(
@@ -119,7 +120,19 @@ struct PanelEntityQuery: EntityQuery {
 
     func suggestedEntities() async throws -> [PanelEntity] {
         if let dashboard = dashboardDependency?.dashboard {
-            let panels = SharedDataManager.loadCachedPanels(dashboardUID: dashboard.dashboardUID)
+            guard let connection = SharedDataManager.loadActiveConnection(),
+                  dashboard.connectionID == connection.id else { return [] }
+            let uid = dashboard.dashboardUID
+            let client = GrafanaAPIClient(connection: connection)
+            if let result = try? await client.getDashboard(uid: uid) {
+                let info = result.dashboard.allPanels.filter(\.isVisualization).map {
+                    PanelInfo(id: $0.id, title: $0.displayTitle, type: $0.type,
+                              datasourceUID: nil, datasourceType: nil, targets: nil)
+                }
+                SharedDataManager.cachePanelList(dashboardUID: uid, panels: info, connectionID: connection.id)
+            }
+            guard SharedDataManager.loadActiveConnection()?.id == connection.id else { return [] }
+            let panels = SharedDataManager.loadCachedPanels(dashboardUID: uid, connectionID: connection.id)
             return panels.map { panel in
                 PanelEntity(
                     id: "\(dashboard.id)\(Self.separator)\(panel.id)",
@@ -181,11 +194,22 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
         }
 
         let from = "now-\(configuration.timeRange ?? "6h")"
-        let snapshot = SharedDataManager.loadPanelSnapshot(connectionID: connection.id,
-            dashboardUID: panel.dashboardUID, panelID: panel.panelID, from: from, theme: "dark")
+        let client = GrafanaAPIClient(connection: connection)
+        var reading: String?
+        if let detail = try? await client.getDashboard(uid: panel.dashboardUID).dashboard,
+           detail.allowsNativeRendering,
+           let definition = detail.allPanels.first(where: { $0.id == panel.panelID }),
+           let format = NativePanelConfiguration.supported(definition),
+           let result = try? await client.queryNativePanel(definition, from: from) {
+            reading = result.widgetReading(configuration: format)
+        }
+        guard SharedDataManager.loadActiveConnection()?.id == connection.id else { return .unconfigured }
+        let snapshot = reading == nil ? SharedDataManager.loadPanelSnapshot(
+            connectionID: connection.id, dashboardUID: panel.dashboardUID,
+            panelID: panel.panelID, from: from, theme: "dark"
+        ) : nil
         var imageData = snapshot?.imageData
-
-        if imageData == nil {
+        if reading == nil && imageData == nil {
             let (width, height): (Int, Int) = {
                 switch family {
                 case .systemSmall:  return (400, 400)
@@ -194,7 +218,7 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
                 default:            return (800, 400)
                 }
             }()
-            imageData = await GrafanaAPIClient(connection: connection).renderedPanelImage(
+            imageData = await client.renderedPanelImage(
                 dashboardUID: panel.dashboardUID,
                 panelID: panel.panelID,
                 width: width, height: height,
@@ -202,15 +226,18 @@ struct PanelWidgetProvider: AppIntentTimelineProvider {
             )
         }
 
+        guard SharedDataManager.loadActiveConnection()?.id == connection.id else { return .unconfigured }
         return PanelWidgetEntry(
             date: snapshot?.capturedAt ?? Date(),
             dashboardTitle: dashboard.title,
             panelTitle: panel.title,
             panelImageData: imageData,
             connectionName: connection.displayName,
-            isPlaceholder: false
+            isPlaceholder: false,
+            reading: reading
         )
     }
+
 }
 
 // MARK: - Widget Views
@@ -231,7 +258,16 @@ struct PanelWidgetView: View {
 
     private var configuredView: some View {
         Group {
-            if let imageData = entry.panelImageData,
+            if let reading = entry.reading {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(entry.panelTitle).font(.caption.bold()).lineLimit(2)
+                    Text(reading).font(.title.bold().monospacedDigit()).foregroundStyle(.orange)
+                        .lineLimit(1).minimumScaleFactor(0.5)
+                    Text(entry.date, style: .time).font(.caption2).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .padding()
+            } else if let imageData = entry.panelImageData,
                let uiImage = UIImage(data: imageData) {
                 // Full-bleed panel image — looks exactly like Grafana.
                 Image(uiImage: uiImage)
@@ -242,7 +278,6 @@ struct PanelWidgetView: View {
                             .padding(5).background(.regularMaterial, in: Capsule()).padding(6)
                     }
             } else {
-                // No snapshot yet — user needs to open the dashboard in the app first.
                 VStack(spacing: 6) {
                     Text(entry.panelTitle)
                         .font(.caption.bold())
@@ -258,7 +293,7 @@ struct PanelWidgetView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
-                    Text("Share a panel image in dark mode, or enable Grafana image rendering.")
+                    Text("Open the panel in GrafLens, share a dark-mode panel image, or enable Grafana image rendering.")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -334,5 +369,179 @@ struct GrafLensPanelWidget: Widget {
 struct GrafLensWidgetBundle: WidgetBundle {
     var body: some Widget {
         GrafLensPanelWidget()
+        #if GRAFLENS_ENABLE_POWER_WIDGET
+        FleetPowerWidget()
+        #endif
+        #if GRAFLENS_ENABLE_BANDWIDTH_WIDGET
+        BandwidthWidget()
+        #endif
+    }
+}
+
+private struct ReadingEntry<Reading: WidgetReading>: TimelineEntry {
+    let date: Date
+    let reading: Reading?
+    var cached = false
+    var message: String?
+
+    static func resolve(_ live: Reading?, key: String, unavailable: String) -> Self {
+        let now = Date()
+        if let live, live.isUsable(at: now) {
+            if let data = try? JSONEncoder().encode(live) { UserDefaults.standard.set(data, forKey: key) }
+            return Self(date: now, reading: live)
+        }
+        if let data = UserDefaults.standard.data(forKey: key),
+           let saved = try? JSONDecoder().decode(Reading.self, from: data), saved.isUsable(at: now) {
+            return Self(date: now, reading: saved, cached: true)
+        }
+        return Self(date: now, reading: nil, message: unavailable)
+    }
+
+    func timeline(unavailable: String) -> Timeline<Self> {
+        let schedule = WidgetFreshness.schedule(for: reading, cached: cached, now: date)
+        let entries = schedule.map { step -> Self in
+            switch step.phase {
+            case .current: return self
+            case .cached: return Self(date: step.date, reading: reading, cached: true)
+            case .unavailable: return Self(date: step.date, reading: nil, message: message ?? unavailable)
+            }
+        }
+        return Timeline(entries: entries, policy: .after(date.addingTimeInterval(WidgetFreshness.reloadInterval)))
+    }
+}
+
+private typealias PowerEntry = ReadingEntry<FleetPower>
+
+private struct FleetProvider: TimelineProvider {
+    private let unavailable = "Power unavailable. Open GrafLens."
+
+    func placeholder(in context: Context) -> PowerEntry {
+        let now = Date()
+        let samples = (0...288).map { i in
+            NativeSample(timestamp: now.addingTimeInterval(Double(i - 288) * 300),
+                         value: 580 + 95 * sin(Double(i) / 13) + 32 * cos(Double(i) / 2))
+        }
+        let demo = NativePanelResult(series: [NativeSeries(id: "example", name: "Example", samples: samples)],
+                                     from: now.addingTimeInterval(-FleetPower.day), to: now, loadedAt: now)
+        return PowerEntry(date: now, reading: FleetPower(instant: demo, history: demo))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (PowerEntry) -> Void) {
+        if context.isPreview { completion(placeholder(in: context)); return }
+        Task { completion(await load()) }
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<PowerEntry>) -> Void) {
+        Task {
+            let entry = await load()
+            completion(entry.timeline(unavailable: unavailable))
+        }
+    }
+
+    private func load() async -> PowerEntry {
+        guard let source = FleetSource.configured else {
+            return PowerEntry(date: Date(), reading: nil, message: "Configure the power panels in the build settings.")
+        }
+        guard let connection = SharedDataManager.loadActiveConnection() else {
+            return PowerEntry(date: Date(), reading: nil, message: "Unlock and connect in GrafLens.")
+        }
+        let key = "fleet.v1.\(connection.id).\(source.uid).\(source.stat).\(source.history)"
+        let client = GrafanaAPIClient(connection: connection, timeout: 8)
+        let live = try? await source.read(using: client)
+        guard SharedDataManager.loadActiveConnection()?.id == connection.id else {
+            return PowerEntry(date: Date(), reading: nil, message: "Connection changed. Open GrafLens.")
+        }
+        return PowerEntry.resolve(live, key: key, unavailable: unavailable)
+    }
+}
+
+private struct FleetPowerWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "FleetPower", provider: FleetProvider()) { entry in
+            FleetPowerView(power: entry.reading, cached: entry.cached, message: entry.message)
+                .widgetURL(WidgetLink.fleetPower.url)
+                .containerBackground(FleetPowerView.background, for: .widget)
+        }
+        .configurationDisplayName("Power")
+        .description("Total metered power in watts and the last 24 hours of readings.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
+
+private typealias BandwidthEntry = ReadingEntry<Bandwidth>
+
+private struct BandwidthProvider: TimelineProvider {
+    private let unavailable = "Bandwidth unavailable. Open GrafLens."
+
+    func placeholder(in context: Context) -> BandwidthEntry {
+        let now = Date()
+        func demo(_ name: String, factor: Double, phase: Double) -> NativeSeries {
+            let samples = (0...288).map { i in
+                let t = Double(i)
+                let value = 2 + sin(t / 9) + 10 * pow(abs(cos(t / 23 + phase)), 12) + cos(t / 2)
+                return NativeSample(timestamp: now.addingTimeInterval((t - 288) * 300), value: factor * value)
+            }
+            return NativeSeries(id: name, name: name, samples: samples)
+        }
+        let rx = demo("Receive", factor: 4e6, phase: 0.1)
+        let tx = demo("Transmit", factor: 1.4e6, phase: 1.8)
+        func instant(_ line: NativeSeries) -> NativePanelResult {
+            let last = NativeSeries(id: line.id, name: line.name, samples: Array(line.samples.suffix(1)))
+            return NativePanelResult(series: [last], from: now, to: now, loadedAt: now)
+        }
+        let history = NativePanelResult(series: [rx, tx], from: now.addingTimeInterval(-Bandwidth.day),
+                                        to: now, loadedAt: now)
+        return BandwidthEntry(date: now, reading: Bandwidth(download: instant(rx), upload: instant(tx), history: history))
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (BandwidthEntry) -> Void) {
+        if context.isPreview { completion(placeholder(in: context)); return }
+        Task { completion(await load()) }
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<BandwidthEntry>) -> Void) {
+        Task {
+            let entry = await load()
+            completion(entry.timeline(unavailable: unavailable))
+        }
+    }
+
+    private func load() async -> BandwidthEntry {
+        guard let source = BandwidthSource.configured else {
+            return BandwidthEntry(date: Date(), reading: nil, message: "Configure the bandwidth panel in the build settings.")
+        }
+        guard let connection = SharedDataManager.loadActiveConnection() else {
+            return BandwidthEntry(date: Date(), reading: nil, message: "Unlock and connect in GrafLens.")
+        }
+        let key = "bandwidth.v1.\(connection.id).\(source.uid).\(source.panelID)"
+        let client = GrafanaAPIClient(connection: connection, timeout: 8)
+        let live = try? await source.read(using: client)
+        guard SharedDataManager.loadActiveConnection()?.id == connection.id else {
+            return BandwidthEntry(date: Date(), reading: nil, message: "Connection changed. Open GrafLens.")
+        }
+        return BandwidthEntry.resolve(live, key: key, unavailable: unavailable)
+    }
+}
+
+private struct BandwidthWidget: Widget {
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "Bandwidth", provider: BandwidthProvider()) { entry in
+            BandwidthWidgetContent(entry: entry)
+                .widgetURL(WidgetLink.bandwidth.url)
+                .containerBackground(FleetPowerView.background, for: .widget)
+        }
+        .configurationDisplayName(BandwidthView.title)
+        .description("Download and upload rates in bits per second with 24 hours of history.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
+
+private struct BandwidthWidgetContent: View {
+    @Environment(\.widgetFamily) private var family
+    let entry: BandwidthEntry
+
+    var body: some View {
+        BandwidthView(reading: entry.reading, cached: entry.cached, message: entry.message, family: family)
     }
 }

@@ -43,7 +43,8 @@ struct ServerCertificate: Equatable, Sendable {
 /// Accepts exactly one otherwise-untrusted certificate, for one connection's own
 /// host and port. Everything else, including sign-in providers on other hosts,
 /// gets the system's normal validation.
-final class ServerTrustPolicy: NSObject, URLSessionDelegate, @unchecked Sendable {
+final class ServerTrustPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let baseURL: URL?
     private let host: String?
     private let port: Int
     private let acceptedFingerprint: String?
@@ -52,13 +53,25 @@ final class ServerTrustPolicy: NSObject, URLSessionDelegate, @unchecked Sendable
 
     init(connection: ServerConnection) {
         let url = connection.baseURL
-        host = url?.host.map(Self.normalized)
+        baseURL = url
+        host = url?.scheme == "https" ? url?.host.map(Self.normalized) : nil
         port = url?.port ?? 443
         acceptedFingerprint = connection.certificateFingerprint
     }
 
     private static func normalized(_ host: String) -> String {
         host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    // Let the sign-in sheet handle external providers. API requests stay under
+    // the configured Grafana prefix, including after a same-host redirect.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard !(task is URLSessionWebSocketTask), task.originalRequest?.httpMethod == "GET",
+              let baseURL, let destination = request.url, ServerConnection.contains(destination, in: baseURL)
+        else { return completionHandler(nil) }
+        completionHandler(request)
     }
 
     func respond(to challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
@@ -82,7 +95,7 @@ final class ServerTrustPolicy: NSObject, URLSessionDelegate, @unchecked Sendable
               [.serverCertificateUntrusted, .serverCertificateHasBadDate,
                .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid].contains(error.code),
               // A redirect elsewhere can fail too; never offer to accept that server.
-              error.failingURL?.host.map(Self.normalized) == host,
+              let failed = error.failingURL, let baseURL, ServerConnection.sameOrigin(failed, baseURL),
               let leaf = lock.withLock({ presented }) else { return nil }
         return ServerCertificate(host: host, certificate: leaf, reason: error.localizedDescription)
     }

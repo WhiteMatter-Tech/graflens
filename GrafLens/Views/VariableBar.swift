@@ -52,6 +52,7 @@ private struct VariableControl: View {
     }
 
     private var selectedDisplay: String {
+        if variable.includeAll == true && selectedValue == "$__all" { return "All" }
         if let option = variable.resolvedOptions.first(where: { $0.rawValue == selectedValue }) {
             return option.displayText
         }
@@ -60,11 +61,15 @@ private struct VariableControl: View {
 
     private var readOnlyText: String {
         let values = viewModel.selections[variable.name] ?? variable.defaultValues
+        if variable.includeAll == true && values == ["$__all"] { return "All" }
         return values.isEmpty ? "—" : values.joined(separator: " + ")
     }
 
     private var menuControl: some View {
         Menu {
+            if variable.includeAll == true {
+                Button("All") { viewModel.updateSelection(variable, values: ["$__all"]) }
+            }
             ForEach(variable.resolvedOptions, id: \.self) { option in
                 Button {
                     HapticManager.selection()

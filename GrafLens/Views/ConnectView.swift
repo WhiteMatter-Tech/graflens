@@ -113,7 +113,8 @@ struct ConnectView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.orange)
-                        .disabled(serverURL.isEmpty || isConnecting)
+                        .disabled(serverURL.isEmpty || isConnecting ||
+                                  (useAuthentication && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                     }
                     .padding(20)
                     .background(.regularMaterial)
@@ -201,7 +202,12 @@ struct ConnectView: View {
     }
 
     private func connect() {
-        attempt(ServerConnection(name: connectionName, url: serverURL, apiKey: apiKey))
+        attempt(ServerConnection(
+            name: connectionName,
+            url: serverURL,
+            apiKey: useAuthentication ? apiKey.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            useServiceAccount: useAuthentication
+        ))
     }
 
     private func attempt(_ connection: ServerConnection) {

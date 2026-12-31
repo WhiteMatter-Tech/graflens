@@ -2,14 +2,39 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BandwidthDashboard</key>
+	<string>$(BANDWIDTH_DASHBOARD)</string>
+	<key>BandwidthLabel</key>
+	<string>$(BANDWIDTH_LABEL)</string>
+	<key>BandwidthPanel</key>
+	<string>$(BANDWIDTH_PANEL)</string>
 	<key>CFBundleDisplayName</key>
 	<string>GrafLens</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).widget-links</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>graflens</string>
+			</array>
+		</dict>
+	</array>
+	<key>FleetDashboard</key>
+	<string>$(FLEET_DASHBOARD)</string>
+	<key>FleetHistory</key>
+	<string>$(FLEET_HISTORY)</string>
+	<key>FleetStat</key>
+	<string>$(FLEET_STAT)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
-	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>GrafLens connects to your Grafana server to load dashboards and metrics on the local network.</string>
 </dict>
 </plist>

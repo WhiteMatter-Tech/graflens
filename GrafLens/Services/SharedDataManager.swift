@@ -2,6 +2,7 @@ import Foundation
 
 /// Shared data access between main app and widget extension via App Groups
 enum SharedDataManager {
+    private static let activeConnectionKey = "widgetActiveConnectionMetadata"
     static let appGroupID = "group.tech.whitematter.graflens"
 
     static var sharedDefaults: UserDefaults? {
@@ -11,21 +12,31 @@ enum SharedDataManager {
     private static func scope(_ connectionID: UUID? = nil) -> String {
         (connectionID ?? loadActiveConnection()?.id)?.uuidString ?? "disconnected"
     }
-    static func clearActiveConnection() { sharedDefaults?.removeObject(forKey: "widgetActiveConnection") }
+    static func clearActiveConnection() {
+        sharedDefaults?.removeObject(forKey: activeConnectionKey)
+    }
+
+    static func removeLegacyWidgetConnection() {
+        sharedDefaults?.removeObject(forKey: "widgetActiveConnection")
+    }
 
     // MARK: - Connection
 
     static func saveActiveConnection(_ connection: ServerConnection) {
-        guard let defaults = sharedDefaults else { return }
-        if let data = try? JSONEncoder().encode(connection) {
-            defaults.set(data, forKey: "widgetActiveConnection")
-        }
+        guard let defaults = sharedDefaults,
+              let data = try? JSONEncoder().encode(connection) else { return }
+        defaults.set(data, forKey: activeConnectionKey)
     }
 
     static func loadActiveConnection() -> ServerConnection? {
         guard let defaults = sharedDefaults,
-              let data = defaults.data(forKey: "widgetActiveConnection"),
-              let connection = try? JSONDecoder().decode(ServerConnection.self, from: data) else { return nil }
+              let data = defaults.data(forKey: activeConnectionKey),
+              var connection = try? JSONDecoder().decode(ServerConnection.self, from: data),
+              connection.baseURL != nil else { return nil }
+        if connection.useServiceAccount {
+            guard let token = try? KeychainManager.readAPIKey(forConnectionID: connection.id), !token.isEmpty else { return nil }
+            connection.apiKey = token
+        }
         return connection
     }
 
@@ -141,4 +152,52 @@ struct PanelInfoTarget: Codable, Hashable {
     let refId: String
     let expr: String?
     let rawSql: String?
+}
+
+/// Reads the inline token only while upgrading old app preferences. The caller
+/// replaces those preferences only after every required Keychain write succeeds.
+enum SavedConnectionMigration {
+    enum Failure: Error { case keychainUnavailable }
+
+    private struct Record: Decodable {
+        let connection: ServerConnection
+        let inlineToken: String?
+        let isLegacy: Bool
+
+        private enum CodingKeys: String, CodingKey { case apiKey, credentialStorageVersion }
+
+        init(from decoder: Decoder) throws {
+            connection = try ServerConnection(from: decoder)
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            isLegacy = try values.decodeIfPresent(Int.self, forKey: .credentialStorageVersion) == nil
+            inlineToken = try values.decodeIfPresent(String.self, forKey: .apiKey)
+        }
+    }
+
+    static func load(
+        _ data: Data, readToken: (UUID) throws -> String?, writeToken: (String, UUID) -> Bool
+    ) throws -> (connections: [ServerConnection], rewrite: Bool) {
+        let records = try JSONDecoder().decode([Record].self, from: data)
+        var rewrite = false
+        let connections = try records.map { record in
+            var connection = record.connection
+            let url = connection.baseURL?.absoluteString ?? ""
+            rewrite = rewrite || url != connection.url || record.isLegacy || record.inlineToken?.isEmpty == false
+            connection.url = url
+            if connection.useServiceAccount {
+                let saved = try readToken(connection.id)
+                if let saved {
+                    connection.apiKey = saved
+                } else if record.isLegacy, let inline = record.inlineToken, !inline.isEmpty {
+                    guard writeToken(inline, connection.id) else { throw Failure.keychainUnavailable }
+                    connection.apiKey = inline
+                } else if record.isLegacy, record.inlineToken == "" {
+                    // Older releases set useServiceAccount on anonymous connections as well.
+                    connection.useServiceAccount = false
+                }
+            }
+            return connection
+        }
+        return (connections, rewrite)
+    }
 }

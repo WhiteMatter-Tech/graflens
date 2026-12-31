@@ -1,5 +1,157 @@
 import Foundation
 
+// MARK: - Widget navigation
+
+/// Only these two links are accepted. Server, credentials and dashboard IDs stay in the app.
+enum WidgetLink: String {
+    case bandwidth = "graflens://widget/bandwidth"
+    case fleetPower = "graflens://widget/fleet-power"
+
+    var url: URL? { URL(string: rawValue) }
+
+    init?(url: URL) {
+        self.init(rawValue: url.absoluteString)
+    }
+
+    func destination(settings: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> WidgetDashboard? {
+        let key = self == .bandwidth ? "BandwidthDashboard" : "FleetDashboard"
+        guard let uid = settings[key] as? String, !uid.isEmpty,
+              uid.range(of: #"[^a-zA-Z0-9_-]"#, options: .regularExpression) == nil else { return nil }
+        return WidgetDashboard(uid: uid, title: self == .bandwidth ? "Bandwidth" : "Power")
+    }
+}
+
+extension TemplateVariable {
+    /// A dashboard's explicit All regex is trusted only in these two bounded forms.
+    /// User selections are always plain labels, never arbitrary regex or PromQL.
+    fileprivate func selector(_ selected: [String]?) -> String? {
+        let values = selected ?? defaultValues
+        let labels: [String]
+        if values == ["$__all"], includeAll == true, let allValue {
+            if allValue == ".*" { return allValue }
+            labels = allValue.components(separatedBy: "|")
+        } else {
+            guard isMultiValue || values.count == 1 else { return nil }
+            labels = values
+        }
+        guard (1...64).contains(labels.count), labels.allSatisfy({ label in
+            (1...128).contains(label.utf8.count) && label.utf8.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
+            }
+        }) else { return nil }
+        return labels.joined(separator: "|")
+    }
+}
+
+extension Panel {
+    /// Only resolve an entire regex matcher. Unresolved templates retain the browser path.
+    func resolvingSelectors(_ variables: [TemplateVariable], selections: [String: [String]]) -> Panel {
+        guard !variables.isEmpty, Set(variables.map(\.name)).count == variables.count else { return self }
+        var copy = self
+        for variable in variables {
+            let name = variable.name
+            guard name.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#, options: .regularExpression) != nil,
+                  !name.hasPrefix("__"), let selector = variable.selector(selections[name]) else { continue }
+            let regex = "${\(name):regex}"
+            copy = copy.mappingExpressions { expr in
+                expr.replacingOccurrences(of: "=~\"$\(name)\"", with: "=~\"\(selector)\"")
+                    .replacingOccurrences(of: "=~\"\(regex)\"", with: "=~\"\(selector)\"")
+            }
+            // Only substitute query items. NativePanelLinks revalidates the final destination.
+            if let links = copy.document["links"]?.array {
+                var doc = copy.document
+                doc["links"] = .array(links.map { item in
+                    guard var link = item.object, let url = link["url"]?.string,
+                          let query = url.firstIndex(of: "?"), !url[..<query].contains("$") else { return item }
+                    let encoded = selector.replacingOccurrences(of: "|", with: "%7C")
+                    link["url"] = .string(url.replacingOccurrences(of: regex, with: encoded))
+                    return .object(link)
+                })
+                copy = Panel(document: doc)
+            }
+        }
+        return copy
+    }
+
+    // Resolve calendar days at load time, including on refresh across midnight.
+    func resolvingDay(in zone: TimeZone, now: Date) -> (panel: Panel, start: Date)? {
+        guard type == "stat", document["timeFrom"] == .string("now/d"),
+              document["targets"]?.array?.allSatisfy({ $0["instant"] == .bool(true) }) == true else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let start = calendar.startOfDay(for: now)
+        let elapsed = Int(now.timeIntervalSince(start))
+        guard elapsed > 0 else { return nil }
+        var doc = document
+        doc.removeValue(forKey: "timeFrom")
+        return (Panel(document: doc).mappingExpressions {
+            $0.replacingOccurrences(of: "[$__range]", with: "[\(elapsed)s]")
+        }, start)
+    }
+
+    /// The expanded card can change its time range independently of the dashboard.
+    func resolvingRange(_ from: String) -> Panel {
+        guard document["timeFrom"]?.string?.isEmpty != false,
+              document["targets"]?.array?.contains(where: { $0["expr"]?.string?.contains("$__") == true }) == true,
+              from.range(of: #"^now-[1-9][0-9]{0,2}[mhd]$"#, options: .regularExpression) != nil,
+              let value = Int(from.dropFirst(4).dropLast()), let unit = from.last,
+              let factor = ["m": 60, "h": 3600, "d": 86400][String(unit)] else { return self }
+        let duration = String(from.dropFirst(4))
+        let seconds = value * factor
+        var copy = document
+        copy["targets"] = .array((document["targets"]?.array ?? []).map { target in
+            guard var item = target.object, let expr = item["expr"]?.string else { return target }
+            let step = Self.intervalSeconds(seconds, panel: document["interval"], target: item["interval"])
+            var resolved = expr.replacingOccurrences(of: "[$__range]", with: "[\(duration)]")
+                .replacingOccurrences(of: "[$__range:", with: "[\(duration):")
+                .replacingOccurrences(of: #"/\s*\$__range_s\b"#, with: "/ \(seconds)", options: .regularExpression)
+            if let step { resolved = resolved.replacingOccurrences(of: "[$__interval]", with: "[\(step)s]") }
+            item["expr"] = .string(resolved)
+            return .object(item)
+        })
+        return Panel(document: copy)
+    }
+
+    static func intervalSeconds(_ seconds: Int, panel: JSONValue?, target: JSONValue?) -> Int? {
+        var step = max(1, (seconds + 599) / 600)
+        for setting in [panel, target].compactMap({ $0 }) where setting != .string("") {
+            guard let raw = setting.string, let unit = raw.last,
+                  let n = Int(raw.dropLast()), (1...86400).contains(n),
+                  let scale = ["s": 1, "m": 60, "h": 3600][String(unit)] else { return nil }
+            step = max(step, n * scale)
+        }
+        return step
+    }
+
+    private func mappingExpressions(_ transform: (String) -> String) -> Panel {
+        guard let targets = document["targets"]?.array else { return self }
+        var copy = document
+        copy["targets"] = .array(targets.map { item in
+            guard var target = item.object, let expr = target["expr"]?.string, expr.contains("$") else { return item }
+            target["expr"] = .string(transform(expr))
+            return .object(target)
+        })
+        return Panel(document: copy)
+    }
+}
+
+struct WidgetDashboard: Hashable, Identifiable {
+    // Two taps on the same link are separate requests, even if the top route is unchanged.
+    let id = UUID()
+    let uid: String
+    let title: String
+}
+
+enum DashboardRefresh: Int, CaseIterable {
+    case off = 0, halfMinute = 30, minute = 60, fiveMinutes = 300
+
+    static let initial: Self = .off
+
+    static func key(for uid: String, connectionID: UUID?) -> String {
+        "dashboardRefresh.\(connectionID?.uuidString ?? "offline").\(uid)"
+    }
+}
+
 // MARK: - Health Check
 
 struct GrafanaHealth: Codable {
@@ -147,6 +299,8 @@ struct Row: Codable {
 
 struct Panel: Codable, Identifiable {
     let document: [String: JSONValue]
+    // Transient dashboard context, never part of the stored panel JSON.
+    var dayZone: TimeZone?
     init(document: [String: JSONValue]) { self.document = document }
     init(from decoder: Decoder) throws { document = try decoder.singleValueContainer().decode([String: JSONValue].self) }
     func encode(to encoder: Encoder) throws {
@@ -156,7 +310,10 @@ struct Panel: Codable, Identifiable {
     var id: Int { document["id"]?.int ?? 0 }
     var title: String? { document["title"]?.string }
     var type: String? { document["type"]?.string }
-    var isNumberPanel: Bool { type == "stat" || type == "singlestat" }
+    var isNumberPanel: Bool {
+        (type == "stat" || type == "singlestat") && (document["targets"]?.array?.count ?? 0) <= 1
+            && !NativeStatGroup.isVector(self)
+    }
     var description: String? { document["description"]?.string }
     var gridPos: GridPos? { document["gridPos"]?.decode() }
     var panels: [Panel]? { document["panels"]?.decode() }
@@ -753,7 +910,7 @@ struct ServerConnection: Codable, Identifiable, Hashable {
     let id: UUID
     var name: String
     var url: String
-    var apiKey: String
+    var apiKey: String = ""
     var useServiceAccount: Bool
     /// Percent-encoded path Grafana is served from ("" at the host root), set once
     /// a health check has confirmed it. Nil until the first successful connection.
@@ -769,12 +926,28 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         self.useServiceAccount = useServiceAccount
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, url, apiKey, useServiceAccount, basePath, certificateFingerprint, credentialStorageVersion
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(url, forKey: .url)
+        // Older versions require this field to decode the connection list.
+        try c.encode("", forKey: .apiKey)
+        try c.encode(useServiceAccount, forKey: .useServiceAccount)
+        try c.encodeIfPresent(basePath, forKey: .basePath)
+        try c.encodeIfPresent(certificateFingerprint, forKey: .certificateFingerprint)
+        try c.encode(1, forKey: .credentialStorageVersion)
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         url = try c.decode(String.self, forKey: .url)
-        apiKey = try c.decode(String.self, forKey: .apiKey)
         useServiceAccount = try c.decode(Bool.self, forKey: .useServiceAccount)
         // Connections saved before subpath support were always verified at the
         // host root, even when the user had pasted a dashboard URL.
@@ -784,6 +957,37 @@ struct ServerConnection: Codable, Identifiable, Hashable {
 
     var displayName: String {
         name.isEmpty ? url : name
+    }
+
+    var originURL: URL? {
+        guard let parsed = parsedURL else { return nil }
+        return Self.baseURL(parsed, path: "")
+    }
+
+    static func sameOrigin(_ first: URL, _ second: URL) -> Bool {
+        guard let scheme = first.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              scheme == second.scheme?.lowercased(),
+              let host = first.host?.lowercased(), !host.isEmpty, host == second.host?.lowercased(),
+              first.user == nil, first.password == nil, second.user == nil, second.password == nil
+        else { return false }
+        let defaultPort = scheme == "https" ? 443 : 80
+        return (first.port ?? defaultPort) == (second.port ?? defaultPort)
+    }
+
+    /// External identity providers must use HTTPS. An explicitly configured
+    /// HTTP server may serve its own login and receive the return navigation.
+    static func allowsLogin(_ url: URL, from baseURL: URL) -> Bool {
+        guard url.user == nil, url.password == nil, url.host?.isEmpty == false else { return false }
+        return url.scheme?.lowercased() == "https" || sameOrigin(url, baseURL)
+    }
+
+    static func contains(_ url: URL, in baseURL: URL) -> Bool {
+        guard sameOrigin(url, baseURL),
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              isSafePath(path), isSafePath(base)
+        else { return false }
+        return base.isEmpty || base == "/" || path == base || path.hasPrefix(base + "/")
     }
 
     /// Where Grafana is served from, without a trailing slash.
@@ -799,11 +1003,12 @@ struct ServerConnection: Codable, Identifiable, Hashable {
         guard let parsed = parsedURL else { return [] }
         let prefixes = Self.prefixes(of: parsed)
         guard let basePath else { return prefixes }
-        return [basePath] + prefixes.filter { $0 != basePath }
+        return ([basePath] + prefixes.filter { $0 != basePath }).filter(Self.isSafePath)
     }
 
     /// Whether a page reached during browser sign-in means Grafana finished it.
     static func isSignedInPage(_ url: URL, baseURL: URL) -> Bool {
+        guard contains(url, in: baseURL) else { return false }
         let base = baseURL.path
         var path = url.path
         if !base.isEmpty && base != "/" {
@@ -815,19 +1020,37 @@ struct ServerConnection: Codable, Identifiable, Hashable {
 
     private var parsedURL: URLComponents? {
         var urlString = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !urlString.hasPrefix("http://") && !urlString.hasPrefix("https://") {
-            urlString = "https://" + urlString
-        }
-        return URLComponents(string: urlString)
+        if !urlString.contains("://") { urlString = "https://" + urlString }
+        guard var parsed = URLComponents(string: urlString), let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", parsed.host?.isEmpty == false,
+              parsed.user == nil, parsed.password == nil,
+              parsed.port.map({ (1...65535).contains($0) }) ?? true,
+              Self.isSafePath(parsed.percentEncodedPath)
+        else { return nil }
+        parsed.scheme = scheme
+        return parsed
     }
 
     private static func baseURL(_ parsed: URLComponents, path: String) -> URL? {
+        guard isSafePath(path) else { return nil }
         var components = URLComponents()
         components.scheme = parsed.scheme
         components.host = parsed.host
         components.port = parsed.port
         components.percentEncodedPath = path
         return components.url
+    }
+
+    private static func isSafePath(_ path: String) -> Bool {
+        guard path.isEmpty || path.hasPrefix("/"),
+              let parsed = URLComponents(string: "https://grafana.invalid" + path),
+              parsed.percentEncodedPath == path, parsed.query == nil, parsed.fragment == nil
+        else { return false }
+        return path.split(separator: "/").allSatisfy {
+            guard let segment = $0.removingPercentEncoding else { return false }
+            return segment != "." && segment != ".." && !segment.contains("/") &&
+                !segment.contains("\\") && !segment.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        }
     }
 
     /// "/a/b" → ["/a/b", "/a", ""]
@@ -879,5 +1102,40 @@ indirect enum JSONValue: Codable, Equatable, Sendable {
     func decode<T: Decodable>() -> T? {
         guard let data = try? JSONEncoder().encode(self) else { return nil }
         return try? JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+/// Only dashboard-relative Grafana destinations. Never forward a connection's credentials.
+enum NativePanelLinks {
+    struct Destination {
+        let title: String
+        let url: URL
+    }
+
+    static func supports(_ panel: Panel) -> Bool {
+        guard let links = panel.document["links"] else { return true }
+        guard let items = links.array, let origin = URL(string: "https://grafana.invalid") else { return false }
+        let epoch = Date(timeIntervalSince1970: 0)
+        return items.allSatisfy { destination($0, origin: origin, from: epoch, to: epoch) != nil }
+    }
+
+    static func destination(_ link: JSONValue, origin: URL, from: Date, to: Date) -> Destination? {
+        guard abs(from.timeIntervalSince1970) < 8.64e12, abs(to.timeIntervalSince1970) < 8.64e12, from <= to,
+              let title = link["title"]?.string, !title.isEmpty, !title.contains("$"),
+              let raw = link["url"]?.string, raw.hasPrefix("/"), !raw.hasPrefix("//"),
+              !raw.contains("\\"), !raw.contains(where: { $0.isNewline }),
+              let host = origin.host, ["https", "http"].contains(origin.scheme),
+              origin.user == nil, origin.password == nil else { return nil }
+        let resolved = raw.replacingOccurrences(of: "${__from}", with: String(Int64(from.timeIntervalSince1970 * 1000)))
+            .replacingOccurrences(of: "${__to}", with: String(Int64(to.timeIntervalSince1970 * 1000)))
+        guard let decoded = resolved.removingPercentEncoding,
+              !decoded.contains("$") || (decoded.hasPrefix("/explore?") && decoded.contains("label_replace(")
+                  && !decoded.replacingOccurrences(of: "\\\"$1\\\"", with: "")
+                    .replacingOccurrences(of: "\\\"$1.0\\\"", with: "").contains("$")),
+              let path = URLComponents(string: resolved)?.path,
+              !path.hasPrefix("//"), !path.contains("\\"), !path.split(separator: "/").contains(".."),
+              let url = URL(string: resolved, relativeTo: origin)?.absoluteURL,
+              url.host == host, url.scheme == origin.scheme, url.port == origin.port else { return nil }
+        return Destination(title: title, url: url)
     }
 }

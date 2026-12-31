@@ -13,8 +13,16 @@ struct CheckAlertsIntent: AppIntent {
               let connections = try? JSONDecoder().decode([ServerConnection].self, from: data),
               let activeID = UserDefaults.standard.string(forKey: "activeConnectionID"),
               let uuid = UUID(uuidString: activeID),
-              let connection = connections.first(where: { $0.id == uuid }) else {
+              var connection = connections.first(where: { $0.id == uuid }),
+              connection.baseURL != nil else {
             return .result(value: "No active Grafana connection")
+        }
+
+        if connection.useServiceAccount {
+            guard let token = try? KeychainManager.readAPIKey(forConnectionID: connection.id) else {
+                return .result(value: "Open GrafLens to make the saved connection available, then try again.")
+            }
+            connection.apiKey = token
         }
 
         let client = GrafanaAPIClient(connection: connection)
